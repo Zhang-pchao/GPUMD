@@ -33,6 +33,9 @@ public:
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
 
+  double** bind_path_bias(double* forces, double& damping_steps);
+  void path_rng_state(std::vector<unsigned char>& state, bool restore);
+
   int get_number_of_beads() const { return number_of_beads; }
 
   double get_temperature1() const { return temperature1_; }
@@ -59,6 +62,9 @@ public:
     Atom& atom,
     GPU_Vector<double>& thermo,
     Force& force) override;
+
+private:
+  const double* path_bias_force = nullptr; // Borrowed from the active PLUMED action.
 
 protected:
   int number_of_atoms = 0;

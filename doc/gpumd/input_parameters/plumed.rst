@@ -71,3 +71,87 @@ Requirements and specifications
 * This keyword requires an external package to operate.
   Instructions for how to set up the `PLUMED package <https://www.plumed.org/>`_ can be found :ref:`here <plumed_setup>`.
 * Increasing the ``interval`` parameter will speed up your simulation if you only want PLUMED to calculate collective variables (CVs). But you have to set it to 1 if your simulation was biased by PLUMED.
+
+Fixed-cell path-integral bias
+-----------------------------
+
+For equilibrium PIMD, extend the same plugin command with an explicit mode::
+
+  plumed <file> 1 <restart> path_integral coordinate_mean [path_checkpoint <stride>]
+  plumed <file> 1 <restart> path_integral cv_mean [path_contraction <lambda>] [path_checkpoint <stride>]
+
+Use constant-temperature, fixed-cell ``ensemble pimd`` with the original Trotter frequencies.
+The atom count/order and the timestep must be fixed. Use a fully periodic orthogonal cell,
+or an orthogonal nonperiodic cell with nonperiodic PLUMED actions. Pressure control,
+Eco-PIMD, RPMD/TRPMD, moving/fixed groups, energy-dependent actions and multiple bias
+owners are unsupported. The three-parameter command remains available for classical MD.
+The existing interval > 1 analysis schedule does not propagate a whole-path bias.
+
+Let :math:`P` denote the number of beads, :math:`c=P^{-1}\sum_b r_b` the image-consistent
+atomic centroid, and :math:`q_b=c+\lambda(r_b-c)`. The physical potential always sees
+:math:`r_b`. Only the input to the bias is contracted. The adapter images each atom's
+beads around bead zero and rejects paths spanning half a box length in a periodic
+Cartesian direction. The default contraction for ``cv_mean`` is 1.
+
+* With ``coordinate_mean``, PLUMED receives the ordinary N-atom system at the centroid.
+* With ``cv_mean``, PLUMED receives P blocks of N logical atoms, all in the same box.
+  PLUMED index ``b*N+i`` denotes one-based physical atom ``i`` in zero-based bead ``b``.
+  Define each CV on its own block, average the components in the PLUMED input,
+  and apply **one** bias/history. No implicit PLUMED replica communicator is created.
+  A LAMMPS ``ENSEMBLE`` input or an all-atoms neighbor list is inappropriate here.
+
+For example, for two atoms and two beads with a bond distance as the CV::
+
+  # run.in, after potential and velocity initialization
+  ensemble pimd 2 300 300 100
+  time_step 0.25
+  plumed path.dat 1 0 path_integral cv_mean path_contraction 0.5
+  run 1000
+
+The corresponding ``path.dat`` is::
+
+  UNITS LENGTH=A ENERGY=eV TIME=fs
+  d0: DISTANCE ATOMS=1,2
+  d1: DISTANCE ATOMS=3,4
+  s: COMBINE ARG=d0,d1 COEFFICIENTS=0.5,0.5 PERIODIC=NO
+  b: RESTRAINT ARG=s AT=1 KAPPA=2
+  PRINT ARG=s,b.bias FILE=COLVAR STRIDE=1
+
+PLUMED reports the scalar :math:`B=V(P^{-1}\sum_b s(q_b))` once per path.
+In GPUMD's scaled-temperature convention the velocity kicks use
+:math:`-P\,\partial B/\partial r_b`. Physical forces in ``dump_beads``, physical
+potential energy and centroid-virial estimators exclude this external bias.
+Their samples still come from the biased simulation. An unbiased free energy
+requires a specified observable, appropriate reweighting and convergence checks.
+
+Path restart
+^^^^^^^^^^^^
+
+To checkpoint a run, append ``path_checkpoint <stride>`` when using a PLUMED
+kernel that provides its native ``CHECKPOINT`` action. The adapter installs this
+action before reading the input. Do not include a second CHECKPOINT directive.
+At every stride and the end of the run, preserve **both** ``<file>.path.md``
+(engine state) and ``<file>.path.cpt`` (PLUMED state), together with the kernel's
+output files. For example, reissue the ensemble and use::
+
+  plumed path.dat 1 1 path_integral cv_mean path_contraction 0.5 path_checkpoint 100
+
+Use the identical bias graph, model, order, masses, temperature, damping, timestep,
+box, mode and contraction, in the same output directory. Supply the ordinary
+GPUMD model/topology and velocity initialization for a new process; the engine
+checkpoint is authoritative for the bead phase space. It includes the complete
+bead coordinates and velocities, previous forces, Langevin generator state
+and simulation clock. It is a same-build, same-device-backend checkpoint.
+The current file format is private to this feature branch. Keep externally
+included action definitions and any auxiliary force-field files unchanged.
+Use a single potential for coupled checkpointing.
+
+The native PLUMED checkpoint stores the field immediately before the recorded
+step. On restart PLUMED rolls back its managed outputs, restores the field and
+replays that step once. The next half-kick consumes the saved applied force.
+A missing, truncated or incompatible pair stops the run. The previous engine
+generation is retained as ``<file>.path.md.prev``; PLUMED maintains its own previous
+generation. After a write interruption, recover a matching archived pair and
+work on copies of the output files. A regular ``restart.xyz`` alone cannot restore
+this path. Long-time trajectory reproducibility across hardware, compilers,
+kernels or precision modes is not promised.

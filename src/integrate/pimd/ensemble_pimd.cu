@@ -26,6 +26,7 @@ Major contributors:
   Zheyong Fan: Initial implementation.
   Zezhu Zeng: Economised path-integral dynamics.
   Hekai Bu: Faster bead dynamics and centroid-virial estimates.
+  Pengchao Zhang: Separated whole-path bias kicks from physical estimators.
 ------------------------------------------------------------------------------*/
 
 #include "eco_pimd.cuh"
@@ -422,12 +423,36 @@ void Ensemble_PIMD::update_eco_modes()
   }
 }
 
+void Ensemble_PIMD::path_rng_state(std::vector<unsigned char>& state, bool restore)
+{
+  const size_t bytes = curand_states.size() * sizeof(gpurandState);
+  if (restore) {
+    if (bytes != state.size())
+      PRINT_INPUT_ERROR("Incompatible PIMD thermostat checkpoint size.");
+    CHECK(gpuMemcpy(curand_states.data(), state.data(), bytes, gpuMemcpyHostToDevice));
+  } else {
+    state.resize(bytes);
+    CHECK(gpuMemcpy(state.data(), curand_states.data(), bytes, gpuMemcpyDeviceToHost));
+  }
+}
+
+double** Ensemble_PIMD::bind_path_bias(double* forces, double& damping_steps)
+{
+  if (use_eco_pimd || path_bias_force || !forces) {
+    PRINT_INPUT_ERROR("Path bias requires original Trotter frequencies and a single bias owner.");
+  }
+  damping_steps = temperature_coupling;
+  path_bias_force = forces;
+  return position_beads.data();
+}
+
 static __global__ void gpu_half_kick(
   const int number_of_atoms,
   const int number_of_beads,
   const double time_step,
   const double* g_mass,
   double** force,
+  const double* path_bias,
   double** velocity)
 {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
@@ -436,7 +461,11 @@ static __global__ void gpu_half_kick(
     const double factor = (time_step * 0.5) / g_mass[n];
     for (int d = 0; d < 3; ++d) {
       const int index_dn = d * number_of_atoms + n;
-      velocity[k][index_dn] += factor * force[k][index_dn];
+      double load = force[k][index_dn];
+      if (path_bias) {
+        load += path_bias[(static_cast<size_t>(k) * 3 + d) * number_of_atoms + n];
+      }
+      velocity[k][index_dn] += factor * load;
     }
   }
 }
@@ -1258,6 +1287,7 @@ void Ensemble_PIMD::compute1(
     time_step,
     atom.mass.data(),
     force_beads.data(),
+    path_bias_force,
     velocity_beads.data());
   GPU_CHECK_KERNEL
 
@@ -1305,6 +1335,7 @@ void Ensemble_PIMD::compute2(
     time_step,
     atom.mass.data(),
     force_beads.data(),
+    path_bias_force,
     velocity_beads.data());
   GPU_CHECK_KERNEL
 

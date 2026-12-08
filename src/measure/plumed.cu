@@ -19,10 +19,12 @@ Interface to the PLUMED plugin: https://www.plumed.org
 Major contributors:
   Jintu Zhang: Initial implementation.
   Zheyong Fan: Corrected biased dynamics and pressure.
+  Pengchao Zhang: Added whole-path PIMD coupling and paired restart.
 ------------------------------------------------------------------------------*/
 
 #ifdef USE_PLUMED
 
+#include "force/force.cuh"
 #include "plumed.cuh"
 #include "utilities/common.cuh"
 #include "utilities/error.cuh"
@@ -30,7 +32,9 @@ Major contributors:
 #include "utilities/gpu_vector.cuh"
 #include "utilities/read_file.cuh"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 #define E_C 1.602176634E-19 // Elementary charge
 #define N_A 6.0221367E23    // Avogadro constant
@@ -83,17 +87,35 @@ void PLUMED::pre_run(
   Force& force)
 {
   n_atom = atom.number_of_atoms;
+  if (path_mode != PathMode::none) {
+    if (checkpoint_stride && force.get_number_of_potentials() != 1)
+      PRINT_INPUT_ERROR("Path checkpointing requires a single potential.");
+    prepare_path(integrate, atom, box);
+  } else if (interval == 1 && is_pimd(integrate.get_type())) {
+    PRINT_INPUT_ERROR("A PLUMED bias on a path integral requires an explicit path_integral mode.");
+  }
   cpu_b_vector = std::vector<double>(9);
   cpu_v_vector = std::vector<double>(9);
-  cpu_m_vector = std::vector<double>(3 * n_atom);
+  cpu_m_vector = std::vector<double>(n_atom);
   cpu_f_vector = std::vector<double>(3 * n_atom);
   cpu_q_vector = std::vector<double>(3 * n_atom);
-  memcpy(cpu_m_vector.data(), atom.cpu_mass.data(), n_atom * sizeof(double));
+  for (int i = 0; i < n_atom; ++i) {
+    cpu_m_vector[i] = atom.cpu_mass[i % atom.number_of_atoms];
+  }
 
+  this->time_step = time_step;
+  if (path_mode != PathMode::none && restart) {
+    checkpoint_path(true, atom, box, integrate, start_step);
+  }
+  if (number_of_steps > std::numeric_limits<int>::max() - start_step) {
+    PRINT_INPUT_ERROR("PLUMED step count overflows the supported integer range.");
+  }
+  final_step = start_step + number_of_steps;
   init(time_step, integrate.get_temperature());
 }
 
-PLUMED::PLUMED(const std::vector<std::string>& tokens)
+PLUMED::PLUMED(const std::vector<std::string>& tokens, const std::string& potential_file)
+  : potential_file(potential_file)
 {
   parse(tokens);
   action_name = "plumed";
@@ -105,8 +127,30 @@ void PLUMED::parse(const std::vector<std::string>& tokens)
   if (!plumed_installed()) {
     PRINT_INPUT_ERROR("PLUMED not installed!\n");
   }
-  if (tokens.size() != 4) {
-    PRINT_INPUT_ERROR("plumed should have 3 parameters.");
+  size_t end = tokens.size();
+  if (end >= 8 && tokens[end - 2] == "path_checkpoint") {
+    if (!is_valid_int(tokens[end - 1], &checkpoint_stride) || checkpoint_stride < 1) {
+      PRINT_INPUT_ERROR("path_checkpoint requires a positive stride.");
+    }
+    end -= 2;
+  }
+  if (end != 4) {
+    if ((end != 6 && end != 8) || tokens[4] != "path_integral") {
+      PRINT_INPUT_ERROR("Expected plumed <file> <interval> <restart> [path_integral <mode>].");
+    }
+    if (tokens[5] == "coordinate_mean" && end == 6) {
+      path_mode = PathMode::coordinate_mean;
+      contraction = 0.0;
+    } else if (tokens[5] == "cv_mean") {
+      path_mode = PathMode::cv_mean;
+      if (
+        end == 8 && (tokens[6] != "path_contraction" || !is_valid_real(tokens[7], &contraction) ||
+                     !std::isfinite(contraction) || contraction < 0.0 || contraction > 1.0)) {
+        PRINT_INPUT_ERROR("path_contraction must be a finite number in [0,1].");
+      }
+    } else {
+      PRINT_INPUT_ERROR("Expected coordinate_mean or cv_mean with optional path_contraction.");
+    }
   }
   input_file = tokens[1];
   output_file = input_file + ".out";
@@ -142,19 +186,40 @@ void PLUMED::init(const double ts, const double T)
   const double charge_unit = 1.0;                       // e -> e
 
   plumed_main = plumed_create();
-  plumed_cmd(plumed_main, "setKbT", &KbT);
+  if (checkpoint_stride) {
+    int supported = 0;
+    plumed_cmd(plumed_main, "checkAction CHECKPOINT", &supported);
+    if (!supported)
+      PRINT_INPUT_ERROR("path_checkpoint requires a PLUMED kernel with CHECKPOINT support.");
+  }
+  if (!uses_path_bias())
+    plumed_cmd(plumed_main, "setKbT", &KbT);
   plumed_cmd(plumed_main, "setMDEngine", engine_name);
   plumed_cmd(plumed_main, "setMDTimeUnits", &time_unit);
   plumed_cmd(plumed_main, "setMDMassUnits", &mass_unit);
   plumed_cmd(plumed_main, "setMDEnergyUnits", &energy_unit);
   plumed_cmd(plumed_main, "setMDLengthUnits", &length_unit);
   plumed_cmd(plumed_main, "setMDChargeUnits", &charge_unit);
-  plumed_cmd(plumed_main, "setPlumedDat", input_file.c_str());
+  if (uses_path_bias())
+    plumed_cmd(plumed_main, "setKbT", &KbT);
+  if (!checkpoint_stride) {
+    plumed_cmd(plumed_main, "setPlumedDat", input_file.c_str());
+  }
   plumed_cmd(plumed_main, "setLogFile", output_file.c_str());
   plumed_cmd(plumed_main, "setTimestep", &time_step);
   plumed_cmd(plumed_main, "setRestart", &restart);
   plumed_cmd(plumed_main, "setNatoms", &n_atom);
+  if (checkpoint_stride && restart) {
+    long long restart_step = start_step;
+    plumed_cmd(plumed_main, "setRestartStep", &restart_step);
+  }
   plumed_cmd(plumed_main, "init", NULL);
+  if (checkpoint_stride) {
+    // Install the kernel's checkpoint directive before any write-capable user action.
+    const std::string directive = "CHECKPOINT FILE=" + input_file + ".path.cpt";
+    plumed_cmd(plumed_main, "readInputLine", directive.c_str());
+    plumed_cmd(plumed_main, "read", input_file.c_str());
+  }
 }
 
 void PLUMED::calculate(int plumed_step, Box& box, Atom& atom)
@@ -229,7 +294,27 @@ void PLUMED::setup_force(
 {
   if (interval == 1) {
     step = 0;
-    calculate(step, box, atom);
+    if (path_mode == PathMode::none) {
+      calculate(step, box, atom);
+    } else {
+      step = start_step;
+      if (restart) {
+        for (int b = 0; b < beads; ++b) {
+          // The initial PES call wrapped the restored coordinates in place.
+          // Resume with the original, image-consistent end-of-step path.
+          atom.position_beads[b].copy_from_host(saved_position.data() + 3 * physical_atoms * b);
+          atom.force_beads[b].copy_from_host(saved_force.data() + 3 * physical_atoms * b);
+        }
+        saved_position.clear();
+        saved_force.clear();
+      }
+      calculate_path(step, box, false, restart != 0);
+      if (restart) {
+        // Replaying the step restores bias history. The following physical half
+        // kick must consume the very same force as the uninterrupted integrator.
+        path_kick.copy_from_host(saved_kick.data());
+      }
+    }
   }
 }
 
@@ -243,8 +328,17 @@ void PLUMED::post_force(
   Force& force)
 {
   if (interval == 1) {
+    if (path_mode != PathMode::none && time_step != this->time_step) {
+      PRINT_INPUT_ERROR("PLUMED path bias requires a constant timestep.");
+    }
     step = step_input + 1;
-    calculate(step, box, atom);
+    if (path_mode == PathMode::none) {
+      calculate(step, box, atom);
+    } else {
+      step += start_step;
+      calculate_path(
+        step, box, checkpoint_stride && (step % checkpoint_stride == 0 || step == final_step));
+    }
   }
 }
 
@@ -262,6 +356,12 @@ void PLUMED::end_of_step(
   Atom& atom,
   Force& force)
 {
+  if (
+    checkpoint_stride && step > start_step &&
+    (step % checkpoint_stride == 0 || step == final_step)) {
+    checkpoint_time = global_time;
+    checkpoint_path(false, atom, box, integrate, step);
+  }
   // interval = 1 is handled by setup_force() and post_force() so the PLUMED
   // bias enters the velocity-Verlet integration at the correct point.
   if (interval == 1 || step_input % interval != 0) {

@@ -18,6 +18,7 @@ The driver class dealing with measurement.
 
 Major contributors:
   Zheyong Fan: Initial implementation.
+  Pengchao Zhang: Integrated path-checkpoint time restoration.
 ------------------------------------------------------------------------------*/
 
 #include "active.cuh"
@@ -110,7 +111,7 @@ bool Measure::parse_action(
   } else if (tokens[0] == "plumed") {
 #ifdef USE_PLUMED
     std::unique_ptr<Action> action;
-    action.reset(new PLUMED(tokens));
+    action.reset(new PLUMED(tokens, first_potential_filename));
     actions_.emplace_back(std::move(action));
 #else
     PRINT_INPUT_ERROR("plumed is available only when USE_PLUMED flag is set.\n");
@@ -325,6 +326,8 @@ bool Measure::parse_action(
 void Measure::pre_run(
   const int number_of_steps,
   const double time_step,
+  double& global_time,
+  bool adaptive_timestep,
   Integrate& integrate,
   std::vector<Group>& group,
   Atom& atom,
@@ -455,7 +458,17 @@ void Measure::pre_run(
   }
 
   for (auto& action : actions_) {
+#ifdef USE_PLUMED
+    auto* plugin = dynamic_cast<PLUMED*>(action.get());
+    if (plugin && plugin->uses_path_bias() && (has_deform || adaptive_timestep)) {
+      PRINT_INPUT_ERROR("PLUMED path bias requires a fixed cell and nonadaptive timestep.");
+    }
+#endif
     action->pre_run(number_of_steps, time_step, integrate, group, atom, box, force);
+#ifdef USE_PLUMED
+    if (plugin && plugin->resumed_time() >= 0.0)
+      global_time = plugin->resumed_time();
+#endif
   }
 }
 

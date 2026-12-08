@@ -31,8 +31,10 @@ public:
   int interval = 1;
   int use_plumed = 0;
 
-  PLUMED(const std::vector<std::string>& tokens);
+  PLUMED(const std::vector<std::string>& tokens, const std::string& potential_file);
 
+  bool uses_path_bias() const { return path_mode != PathMode::none; }
+  double resumed_time() const { return restart && uses_path_bias() ? checkpoint_time : -1.0; }
   void parse(const std::vector<std::string>& tokens);
   void init(const double ts, const double T);
 
@@ -85,6 +87,23 @@ public:
     const double temperature);
 
 protected:
+  enum class PathMode { none, coordinate_mean, cv_mean };
+  PathMode path_mode = PathMode::none;
+  double contraction = 1.0;
+  int beads = 0;
+  int physical_atoms = 0;
+  double** bead_positions = nullptr;
+  GPU_Vector<double> path_work;
+  GPU_Vector<double> path_kick;
+  std::string potential_file;
+  double damping_steps = 0;
+  double checkpoint_time = 0.0;
+  int checkpoint_stride = 0, start_step = 0, final_step = 0;
+  std::vector<double> saved_position, saved_force, saved_kick;
+  void
+  checkpoint_path(bool reading, Atom& atom, Box& box, Integrate& integrate, int& absolute_step);
+  void calculate_path(int plumed_step, Box& box, bool checkpoint, bool use_saved_positions = false);
+  void prepare_path(Integrate& integrate, Atom& atom, Box& box);
   int n_atom;
   int restart;
   int stop_flag;

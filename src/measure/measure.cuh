@@ -41,6 +41,8 @@ public:
   void pre_run(
     const int number_of_steps,
     const double time_step,
+    double& global_time,
+    bool adaptive_timestep,
     Integrate& integrate,
     std::vector<Group>& group,
     Atom& atom,

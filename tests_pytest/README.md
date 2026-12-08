@@ -208,3 +208,11 @@ c++ -std=c++14 -Isrc tests_pytest/generate_spin_md_layouts.cpp -o /path/to/gener
 ```
 
 Both outputs use the project license header and repository formatting.
+
+With a PLUMED-enabled deterministic build (`-DDEBUG`) on a GPU, run the fixed-cell path coupling tests
+with `GPUMD_PLUMED_EXECUTABLE=/absolute/path/to/gpumd pytest -q test_plumed_path.py`.
+The tests compare actual bead velocities and physical estimators with independent
+finite differences, including a pure internal-mode force and both endpoints.
+The paired trajectory comparisons use matching Langevin noise. The standalone
+`test_path_restart_history` also works with a release build and a PLUMED kernel
+with CHECKPOINT and OPES support.
