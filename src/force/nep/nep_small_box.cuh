@@ -13,6 +13,13 @@
     along with GPUMD.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+/*----------------------------------------------------------------------------80
+Small-box NEP kernels.
+Major contributors:
+  Zheyong Fan: Initial implementation.
+  Pengchao Zhang: Compile-time descriptor bounds for small-cell evaluation.
+------------------------------------------------------------------------------*/
+
 #include "model/box.cuh"
 #include "nep.cuh"
 #include "utilities/common.cuh"
@@ -118,7 +125,23 @@ static __global__ void find_neighbor_list_small_box(
   }
 }
 
-template <bool use_temperature>
+static constexpr int small_box_order = 4;
+static constexpr int small_box_basis = 8;
+static constexpr int small_box_l_max = 4;
+
+// The caller verifies these values before selecting the specialized kernel.
+// Constant loop bounds allow the compiler to unroll the existing arithmetic.
+template <bool fixed_shape>
+static __device__ __forceinline__ void set_small_box_shape(NEP::ParaMB& paramb)
+{
+  if (fixed_shape) {
+    paramb.n_max_radial = paramb.n_max_angular = small_box_order;
+    paramb.basis_size_radial = paramb.basis_size_angular = small_box_basis;
+    paramb.L_max = small_box_l_max;
+  }
+}
+
+template <bool use_temperature, bool fixed_shape>
 static __global__ void find_descriptor_small_box(
   const float temperature,
   NEP::ParaMB paramb,
@@ -142,6 +165,7 @@ static __global__ void find_descriptor_small_box(
   double* g_virial,
   float* g_sum_fxyz)
 {
+  set_small_box_shape<fixed_shape>(paramb);
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
     int t1 = g_type[n1];
@@ -238,6 +262,7 @@ static __global__ void find_descriptor_small_box(
   }
 }
 
+template <bool fixed_shape>
 static __global__ void find_force_radial_small_box(
   NEP::ParaMB paramb,
   NEP::ANN annmb,
@@ -256,6 +281,7 @@ static __global__ void find_force_radial_small_box(
   double* g_fz,
   double* g_virial)
 {
+  set_small_box_shape<fixed_shape>(paramb);
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
     int t1 = g_type[n1];
@@ -328,6 +354,7 @@ static __global__ void find_force_radial_small_box(
   }
 }
 
+template <bool fixed_shape>
 static __global__ void find_force_angular_small_box(
   NEP::ParaMB paramb,
   NEP::ANN annmb,
@@ -347,6 +374,7 @@ static __global__ void find_force_angular_small_box(
   double* g_fz,
   double* g_virial)
 {
+  set_small_box_shape<fixed_shape>(paramb);
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
 

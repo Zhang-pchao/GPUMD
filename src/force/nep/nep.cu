@@ -24,6 +24,7 @@ Major contributors:
   Jiahui Liu: Short-range ZBL repulsion.
   Jiuyang Shi: Temperature-dependent NEP models.
   Denan Li: Reuse of GPU buffers for small-cell NEP evaluation.
+  Pengchao Zhang: CUDA kernel selection for small systems with a common descriptor shape.
   Zaixu Duan: Additional four-body NEP descriptors.
   Yixin Deng: Fixed integer overflow in large-system array indexing.
   Erik Fransson: Increased NEP descriptor limits.
@@ -926,7 +927,16 @@ void NEP::compute_small_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  const int BLOCK_SIZE = 64;
+  // Keep the general launch for other model shapes and larger systems.
+#ifdef USE_HIP
+  constexpr bool fixed_shape = false;
+#else
+  const bool fixed_shape =
+    N2 - N1 <= 256 && paramb.n_max_radial == small_box_order &&
+    paramb.n_max_angular == small_box_order && paramb.basis_size_radial == small_box_basis &&
+    paramb.basis_size_angular == small_box_basis && paramb.L_max == small_box_l_max;
+#endif
+  const int BLOCK_SIZE = fixed_shape ? 16 : 64;
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
@@ -981,7 +991,10 @@ void NEP::compute_small_box(
     output_file.close();
   }
 
-  find_descriptor_small_box<use_temperature><<<grid_size, BLOCK_SIZE>>>(
+  auto find_descriptor_small_box_kernel = fixed_shape
+                                            ? find_descriptor_small_box<use_temperature, true>
+                                            : find_descriptor_small_box<use_temperature, false>;
+  find_descriptor_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
     temperature,
     paramb,
     annmb,
@@ -1005,7 +1018,9 @@ void NEP::compute_small_box(
     nep_data.sum_fxyz.data());
   GPU_CHECK_KERNEL
 
-  find_force_radial_small_box<<<grid_size, BLOCK_SIZE>>>(
+  auto find_force_radial_small_box_kernel =
+    fixed_shape ? find_force_radial_small_box<true> : find_force_radial_small_box<false>;
+  find_force_radial_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
     paramb,
     annmb,
     N,
@@ -1024,7 +1039,9 @@ void NEP::compute_small_box(
     virial_per_atom.data());
   GPU_CHECK_KERNEL
 
-  find_force_angular_small_box<<<grid_size, BLOCK_SIZE>>>(
+  auto find_force_angular_small_box_kernel =
+    fixed_shape ? find_force_angular_small_box<true> : find_force_angular_small_box<false>;
+  find_force_angular_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
     paramb,
     annmb,
     N,
