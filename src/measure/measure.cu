@@ -460,6 +460,9 @@ void Measure::pre_run(
   for (auto& action : actions_) {
 #ifdef USE_PLUMED
     auto* plugin = dynamic_cast<PLUMED*>(action.get());
+    if (plugin && plugin->uses_path_bias() && (has_mc || has_enhanced_sampling)) {
+      PRINT_INPUT_ERROR("PLUMED path bias requires fixed atom identities and a single bias owner.");
+    }
     if (plugin && plugin->uses_path_bias() && (has_deform || adaptive_timestep)) {
       PRINT_INPUT_ERROR("PLUMED path bias requires a fixed cell and nonadaptive timestep.");
     }

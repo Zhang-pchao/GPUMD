@@ -86,8 +86,10 @@ void PLUMED::checkpoint_path(
   hash_bytes(signature, box.cpu_h, 9 * sizeof(double));
   hash_bytes(signature, &box.pbc_x, sizeof(box.pbc_x));
   hash_bytes(signature, atom.cpu_mass.data(), atom.cpu_mass.size() * sizeof(double));
-  for (const auto& symbol : atom.cpu_atom_symbol)
+  for (int i = 0; i < physical_atoms; ++i) {
+    const auto& symbol = atom.get_symbol(i);
     hash_bytes(signature, symbol.c_str(), symbol.size() + 1);
+  }
 #ifdef USE_HIP
   const long long toolkit = -static_cast<long long>(HIP_VERSION);
 #else
