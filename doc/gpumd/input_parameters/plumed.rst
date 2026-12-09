@@ -72,39 +72,42 @@ Requirements and specifications
   Instructions for how to set up the `PLUMED package <https://www.plumed.org/>`_ can be found :ref:`here <plumed_setup>`.
 * Increasing the ``interval`` parameter will speed up your simulation if you only want PLUMED to calculate collective variables (CVs). But you have to set it to 1 if your simulation was biased by PLUMED.
 
-Fixed-cell path-integral bias
------------------------------
+Path-integral bias
+------------------
 
 For equilibrium PIMD, extend the same plugin command with an explicit mode::
 
   plumed <file> 1 <restart> path_integral coordinate_mean [path_checkpoint <stride>]
   plumed <file> 1 <restart> path_integral cv_mean [path_contraction <lambda>] [path_checkpoint <stride>]
 
-Use a fixed atom count/order, a constant timestep and an orthogonal cell.
+Use a fixed atom count/order, a constant timestep and uniform periodicity (all directions periodic or all open).
 The path integrators supported by this command are:
 
-* Fixed-cell, constant-temperature ``pimd`` with ordinary or Eco frequencies.
+* Fixed-cell, orthogonal or triclinic ``pimd`` with ordinary or Eco frequencies.
 * ``rpmd`` and ``trpmd`` after native PIMD initialization. The path temperature
   is inherited from the final PIMD target. A fixed restraint changes the
   dynamics. Remove the bias for an unbiased dynamics segment and use an
   appropriate initial ensemble. Time under an evolving bias cannot be
   interpreted as a physical reaction time.
-* Isotropic, constant-temperature ``pimd_scr`` (stochastic cell rescaling)
-  and isotropic ``pimd`` (Berendsen pressure relaxation). These require a
+* Native isotropic, three-axis and six-component ``pimd_scr`` (stochastic cell rescaling)
+  and ``pimd`` (Berendsen pressure relaxation). These require a
   fully periodic box. Berendsen pressure control does not reproduce
   equilibrium volume fluctuations.
 
 Fixed cells may also be fully nonperiodic if the PLUMED actions support
-that boundary. Moving/fixed groups, an external deformation, anisotropic
-pressure control, energy-dependent actions and multiple bias owners are
+that boundary. Three-axis pressure uses an orthogonal cell. Six-component pressure
+allows a fully periodic triclinic cell. Each PLUMED action must also support the
+cell throughout the run. For a Voronoi plugin with orthogonal-only GPU kernels,
+select its triclinic-capable CPU backend before using a shear barostat. Moving/fixed groups, an external deformation,
+energy-dependent actions and multiple bias owners are
 unsupported. The three-parameter command remains available for classical MD.
 The existing interval > 1 analysis schedule does not propagate a whole-path bias.
 
 Let :math:`P` denote the number of beads, :math:`c=P^{-1}\sum_b r_b` the image-consistent
 atomic centroid, and :math:`q_b=c+\lambda(r_b-c)`. The physical potential always sees
 :math:`r_b`. Only the input to the bias is contracted. The adapter images each atom's
-beads around bead zero and rejects paths spanning half a box length in a periodic
-Cartesian direction. The default contraction for ``cv_mean`` is 1.
+beads around bead zero and rejects paths spanning half a cell or more along a periodic
+fractional coordinate. The default contraction for ``cv_mean`` is 1.
 
 * With ``coordinate_mean``, PLUMED receives the ordinary N-atom system at the centroid.
 * With ``cv_mean``, PLUMED receives P blocks of N logical atoms, all in the same box.
@@ -137,18 +140,29 @@ potential energy and centroid-virial estimators exclude this external bias.
 Their samples still come from the biased simulation. An unbiased free energy
 requires a specified observable, appropriate reweighting and convergence checks.
 
-Isotropic bias pressure
-^^^^^^^^^^^^^^^^^^^^^^^
+Bias pressure
+^^^^^^^^^^^^^
 
-The native isotropic barostat rescales atomic centroids while preserving
+The native PIMD barostats rescale atomic centroids while preserving
 internal displacements. With PLUMED logical-atom forces :math:`f_b` and
 its virial tensor :math:`W` (PLUMED sign convention), the contribution
-added to the instantaneous pressure used by the barostat is
+added to the instantaneous isotropic pressure is
 
 .. math::
 
    p_{B} = \frac{-\mathrm{tr}(W) -
    \sum_{i,b}(q_{ib}-c_i)\cdot f_{ib}}{3V}.
+
+For independent diagonal or symmetric strains the barostat uses the corresponding components
+of the bias pressure tensor,
+
+.. math::
+
+   \Pi_B = -\mathrm{sym}\!\left(W + \sum_{i,b}
+            (q_{ib}-c_i)\otimes f_{ib}\right)/V .
+
+Here sym denotes the symmetric part. A symmetric shear changes two off-diagonal components.
+The pressure tensor contains their average.
 
 The PLUMED tensor includes explicit dependence on the periodic cell.
 For a centroid-only graph the displacement term vanishes. Forces on the
@@ -156,6 +170,20 @@ logical atoms already include the derivative of the declared graph. No
 additional bead-count multiplier enters this pressure. The pressure columns
 in ``thermo.out`` retain the native physical estimator and exclude this
 separate external bias contribution.
+
+Temperature ramps
+^^^^^^^^^^^^^^^^^
+
+For pimd and pimd_scr the native target can change linearly from the specified
+initial to final temperature. During a ramp no constant bath temperature is sent
+to PLUMED. A thermal action such as OPES needs its own explicit reference
+temperature (TEMP). That reference stays fixed while the GPUMD bath changes.
+A ramp with adaptive bias is a driven protocol. Equilibrium free-energy
+estimators require additional justification.
+To resume an interrupted ramp, specify the original endpoints and run only
+the remaining steps (or a portion of them). The checkpoint restores the
+original ramp duration, elapsed steps and Eco-frequency solver state. Starting
+a second ramp from a completed ramp checkpoint is unsupported.
 
 Path restart
 ^^^^^^^^^^^^
@@ -171,7 +199,7 @@ output files. For example, reissue the ensemble and use::
 
 Use the identical bias graph, model, order, masses, temperature, damping, timestep,
 ensemble, mode and contraction, in the same output directory. Use the same
-fixed box when applicable. For isotropic control the checkpoint restores the
+fixed box when applicable. For pressure control the checkpoint restores the
 cell used to evaluate the bias and the rescaled cell used by the next step.
 It also checks the pressure parameters and saves the stochastic barostat
 generator and its spare Gaussian variate. Eco runs check the maximum frequency.

@@ -85,6 +85,8 @@ public:
   void set_temperature_range(
     const double temperature1, const double temperature2, const int number_of_steps);
   void advance_temperature();
+  double get_force_temperature() const { return temperature; }
+  void restore_force_temperature(double value) { temperature = value; }
   int get_number_of_potentials() const;
 #ifndef GPUMD_WPE_ENABLED
   bool is_short_range_nep() const { return is_short_range_nep_; }

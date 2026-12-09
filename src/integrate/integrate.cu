@@ -94,22 +94,15 @@ void Integrate::path_rng_state(std::vector<unsigned char>& state, bool restore)
 }
 
 double** Integrate::bind_path_bias(
-  double* forces,
-  double& damping_steps,
-  const double* isotropic_virial,
-  std::vector<double>& settings)
+  double* forces, double& damping_steps, const double* bias_virial, std::vector<double>& settings)
 {
   if (
-    !is_pimd(type) ||
-    (type == EnsembleType::PIMD &&
-     (num_target_pressure_components > 1 || temperature1 != temperature2)) ||
-    fixed_group >= 0 || move_group >= 0 || deform_x || deform_y || deform_z || deform_xy ||
-    deform_xz || deform_yz) {
-    PRINT_INPUT_ERROR("Path bias requires unconstrained constant-temperature PIMD with fixed cell "
-                      "or isotropic pressure.");
+    !is_pimd(type) || fixed_group >= 0 || move_group >= 0 || deform_x || deform_y || deform_z ||
+    deform_xy || deform_xz || deform_yz) {
+    PRINT_INPUT_ERROR("Path bias requires unconstrained PIMD without external deformation.");
   }
   return static_cast<Ensemble_PIMD*>(ensemble_.get())
-    ->bind_path_bias(forces, damping_steps, isotropic_virial, settings);
+    ->bind_path_bias(forces, damping_steps, bias_virial, settings);
 }
 
 const double* Integrate::get_energy_transferred() const { return ensemble_->energy_transferred; }
@@ -193,6 +186,7 @@ void Integrate::finalize(const Atom& atom, const Box& box)
     ensemble_->finalize_run(atom, box);
   }
   ensemble_.reset();
+  ramp_offset = ramp_steps = 0;
   type = EnsembleType::UNKNOWN;
   fixed_group = -1; // no group has an index of -1
   move_group = -1;
@@ -206,6 +200,12 @@ void Integrate::finalize(const Atom& atom, const Box& box)
   deform_yz = 0;
 }
 
+void Integrate::resume_path_ramp(int offset, int length)
+{
+  ramp_offset = offset;
+  ramp_steps = length;
+}
+
 void Integrate::compute1(
   const double time_step,
   const int step,
@@ -216,7 +216,8 @@ void Integrate::compute1(
   GPU_Vector<double>& thermo)
 {
   Ensemble& ensemble = *ensemble_;
-  const double step_over_number_of_steps = double(step) / number_of_steps;
+  const double step_over_number_of_steps =
+    ramp_steps ? double(ramp_offset + step) / ramp_steps : double(step) / number_of_steps;
   if (type == EnsembleType::NVE || type == EnsembleType::RPMD || type == EnsembleType::TRPMD) {
     ensemble.temperature = temperature2;
   } else if (is_standard_nvt(type) || is_standard_npt(type) || type == EnsembleType::PIMD) {
@@ -241,7 +242,8 @@ void Integrate::compute2(
   Force& force)
 {
   Ensemble& ensemble = *ensemble_;
-  const double step_over_number_of_steps = double(step) / number_of_steps;
+  const double step_over_number_of_steps =
+    ramp_steps ? double(ramp_offset + step) / ramp_steps : double(step) / number_of_steps;
   if (type == EnsembleType::NVE || type == EnsembleType::RPMD || type == EnsembleType::TRPMD) {
     ensemble.temperature = temperature2;
   } else if (is_standard_nvt(type) || is_standard_npt(type) || type == EnsembleType::PIMD) {

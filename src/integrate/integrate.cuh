@@ -49,6 +49,7 @@ private:
 
   // PIMD
   int number_of_beads;
+  int ramp_offset = 0, ramp_steps = 0;
 
 public:
   bool has_ensemble() const;
@@ -73,8 +74,9 @@ public:
   double** bind_path_bias(
     double* forces,
     double& damping_steps,
-    const double* isotropic_virial,
+    const double* bias_virial,
     std::vector<double>& settings);
+  void resume_path_ramp(int offset, int length);
   void path_rng_state(std::vector<unsigned char>& state, bool restore);
   const double* get_energy_transferred() const;
   const std::vector<double>& get_energy_transferred_n() const;

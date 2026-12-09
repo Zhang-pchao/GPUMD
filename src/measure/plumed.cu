@@ -104,6 +104,9 @@ void PLUMED::pre_run(
   }
 
   this->time_step = time_step;
+  const bool ramp = uses_path_bias() && integrate.get_type() == EnsembleType::PIMD &&
+                    integrate.get_temperature1() != integrate.get_temperature2();
+  ramp_length = ramp ? number_of_steps : 0;
   if (path_mode != PathMode::none && restart) {
     checkpoint_path(true, atom, box, integrate, start_step);
   }
@@ -111,6 +114,14 @@ void PLUMED::pre_run(
     PRINT_INPUT_ERROR("PLUMED step count overflows the supported integer range.");
   }
   final_step = start_step + number_of_steps;
+  if (ramp && restart) {
+    if (final_step > ramp_length)
+      PRINT_INPUT_ERROR("Cannot extend a restarted PIMD ramp beyond its original endpoint.");
+    integrate.resume_path_ramp(start_step, ramp_length);
+    force.set_temperature_range(
+      integrate.get_temperature1(), integrate.get_temperature2(), ramp_length);
+    force.restore_force_temperature(ramp_force_temperature);
+  }
   init(time_step, uses_path_bias() ? integrate.get_temperature2() : integrate.get_temperature());
 }
 
@@ -200,7 +211,8 @@ void PLUMED::init(const double ts, const double T)
   plumed_cmd(plumed_main, "setMDEnergyUnits", &energy_unit);
   plumed_cmd(plumed_main, "setMDLengthUnits", &length_unit);
   plumed_cmd(plumed_main, "setMDChargeUnits", &charge_unit);
-  if (uses_path_bias())
+  // PLUMED thermal actions initialize once. During a ramp they require an explicit reference TEMP.
+  if (uses_path_bias() && !ramp_length)
     plumed_cmd(plumed_main, "setKbT", &KbT);
   if (!checkpoint_stride) {
     plumed_cmd(plumed_main, "setPlumedDat", input_file.c_str());
@@ -360,6 +372,8 @@ void PLUMED::end_of_step(
     checkpoint_stride && step > start_step &&
     (step % checkpoint_stride == 0 || step == final_step)) {
     checkpoint_time = global_time;
+    if (ramp_length)
+      ramp_force_temperature = force.get_force_temperature();
     checkpoint_path(false, atom, box, integrate, step);
   }
   // interval = 1 is handled by setup_force() and post_force() so the PLUMED

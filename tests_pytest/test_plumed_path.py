@@ -13,11 +13,11 @@ _KB = 8.617343e-5
 _HBAR = 0.06465412
 
 
-def _run(exe, directory, p, lam, k0, k1, centroid=False, opposite=False, ensemble=None, volume=False):
+def _run(exe, directory, p, lam, k0, k1, centroid=False, opposite=False, ensemble=None, volume=False, cell="20 0 0 0 20 0 0 0 20", atoms=None):
     directory.mkdir()
     (directory / 'model.xyz').write_text(
-        '2\nLattice="20 0 0 0 20 0 0 0 20" pbc="T T T" '
-        'Properties=species:S:1:pos:R:3:mass:R:1\nH 19.8 5 5 1\nH 0.6 5.2 5.3 1\n')
+        f'2\nLattice="{cell}" pbc="T T T" '
+        'Properties=species:S:1:pos:R:3:mass:R:1\n'+(atoms or 'H 19.8 5 5 1\nH 0.6 5.2 5.3 1\n'))
     (directory / 'lj.txt').write_text('lj 1 H\n0 1 3\n')
     ens = f'ensemble pimd {p} 300 300 100\n'
     mode = 'coordinate_mean' if centroid else f'cv_mean path_contraction {lam}'
@@ -115,9 +115,7 @@ def test_opposite_internal_load(tmp_path):
     ("pimd 2 300 300 100","1 0 path_integral cv_mean path_contraction nan","[0,1]"),
     ("pimd 2 300 300 100","1 0 path_integral unknown","coordinate_mean or cv_mean"),
     ("pimd 2 300 300 100","1 0","explicit path_integral"),
-    ("pimd 2 300 320 100","1 0 path_integral coordinate_mean","constant-temperature"),
 
-    ("pimd 2 300 300 100 0 0 0 100 100 100 1000","1 0 path_integral cv_mean","isotropic"),
     ("pimd 2 300 300 100","1 1 path_integral cv_mean","path_checkpoint"),
     ("pimd 2 300 300 100","1 1 path_integral cv_mean path_checkpoint 1","checkpoint"),
     ("nvt_bdp 300 300 100","1 0 path_integral coordinate_mean","ensemble pimd"),
@@ -136,7 +134,9 @@ def test_path_rejects_unsupported_inputs(tmp_path,ensemble,options,diagnostic):
 
 @pytest.mark.parametrize('ens', ['pimd 2 300 300 100', 'pimd 2 300 300 100 eco 3500',
                                  'rpmd 2', 'trpmd 2', 'pimd_scr 2 300 300 100 0 100 1000',
-                                 'pimd 2 300 300 100 0 100 1000'])
+                                 'pimd 2 300 300 100 0 100 1000',
+  'pimd_scr 2 300 300 100 0 0 0 100 110 120 1000',
+  'pimd_scr 2 300 300 100 0 0 0 0 0 0 100 110 120 90 80 70 1000'])
 def test_path_restart_history(tmp_path,ens):
     """Fork one stochastic two-bead checkpoint and compare alternate segment lengths."""
     import shutil
@@ -197,7 +197,7 @@ def test_path_restart_history(tmp_path,ens):
         'pimd_scr 2 300 300 100 0 100 1000': 'pimd_scr 2 300 300 100 0 200 1000',
         'pimd 2 300 300 100 0 100 1000': 'pimd_scr 2 300 300 100 0 100 1000',
     }
-    assert 'mismatch' in run(broken, 1, 4, False, incompatible[ens])
+    assert 'mismatch' in run(broken, 1, 4, False, incompatible.get(ens,ens.replace('110','112')))
     # A valid engine file paired with a different native history must be rejected.
     shutil.copyfile(direct / 'graph.dat.path.cpt', broken / 'graph.dat.path.cpt')
     assert 'mismatch' in run(broken, 1, 4, False)
@@ -251,7 +251,9 @@ def test_isotropic_centroid_strain(tmp_path,lam):
     np.testing.assert_allclose(measured,pressure,rtol=3e-5,atol=2e-9)
 
 @pytest.mark.parametrize('ens', ['pimd 4 300 300 100 eco 3500', 'rpmd 4', 'trpmd 4',
-                                 'pimd_scr 4 300 300 100 0 100 1000'])
+                                 'pimd_scr 4 300 300 100 0 100 1000', 'pimd 4 300 350 100',
+  'pimd_scr 4 300 300 100 0 0 0 100 110 120 1000',
+  'pimd_scr 4 300 300 100 0 0 0 0 0 0 100 110 120 90 80 70 1000'])
 def test_zero_bias_matches_native(tmp_path,ens):
     exe=os.environ.get('GPUMD_PLUMED_EXECUTABLE')
     if not exe: pytest.skip('requires a PLUMED-enabled GPU executable')
@@ -304,3 +306,98 @@ def test_scr_pressure_noise(tmp_path):
     g=160.2177/(3*100*1000); kbt=_KB*300
     z=(L/prev-1-g*2*kbt/vol)/np.sqrt(2*g*kbt/(3*vol))
     assert abs(np.mean(z))<.1 and abs(np.var(z)-1)<.15
+
+@pytest.mark.parametrize('triclinic', [False, True])
+@pytest.mark.parametrize('lam', [0., .5, 1.])
+def test_path_tensor_strain(tmp_path, triclinic, lam):
+    """Differentiate a periodic bond and a volume restraint under centroid strain."""
+    exe = os.environ.get('GPUMD_PLUMED_EXECUTABLE')
+    if not exe:
+        pytest.skip('requires a PLUMED-enabled GPU executable')
+    cell = '20 0 0 2 20 0 -1 3 20' if triclinic else '20 0 0 0 20 0 0 0 20'
+    h0 = np.fromstring(cell, sep=' ').reshape(3, 3).T
+    n = 6 if triclinic else 3
+    params = ' '.join(['0']*n + ['10']*n + ['20'])
+    ens = 'pimd 4 300 300 100 '+params
+    fixed = _run(exe, tmp_path/'fixed', 4, lam, 0, 0, cell=cell)
+    zero = _run(exe, tmp_path/'zero', 4, lam, 0, 0, ensemble=ens, volume=True, cell=cell)
+    loaded = _run(exe, tmp_path/'loaded', 4, lam, 0, 2, ensemble=ens, volume=True, cell=cell)
+    delta = fixed[0]-fixed[0][:1]
+    def mic(r, h):
+        s = r @ np.linalg.inv(h).T
+        return (s-np.rint(s)) @ h.T
+    u = mic(delta, h0)
+    c = fixed[0][:1] + u.mean(0)
+    def energy(strain):
+        h = (np.eye(3)+strain) @ h0
+        q = c @ (np.eye(3)+strain).T + lam*(u-u.mean(0))
+        d = mic(q[:,1]-q[:,0], h)
+        return np.linalg.norm(d, axis=1).mean()**2 + .001*(np.linalg.det(h)-7999)**2
+    measured = (loaded[4][9:]-zero[4][9:]).reshape(3,3).T @ np.linalg.inv(h0)
+    measured *= 3*20*10/160.2177
+    for i,j in [(0,0),(1,1),(2,2),(0,1),(0,2),(1,2)][:n]:
+        diff = np.zeros((3,3))
+        diff[i,j] = diff[j,i] = 1e-6 if i==j else 0.5e-6
+        fd = -(energy(diff)-energy(-diff))/(2e-6*np.linalg.det(h0))
+        np.testing.assert_allclose(measured[i,j], fd, rtol=1e-4, atol=2e-9)
+
+@pytest.mark.parametrize('eco', ['', ' eco 3500'])
+def test_interrupted_temperature_ramp(tmp_path, eco):
+    """Restore the penultimate checkpoint of a declared 12-step ramp."""
+    import shutil
+    exe = os.environ.get('GPUMD_PLUMED_EXECUTABLE')
+    if not exe:
+        pytest.skip('requires a PLUMED-enabled GPU executable')
+    d=tmp_path/'full'
+    d.mkdir()
+    (d/'model.xyz').write_text('2\nLattice="20 0 0 1 20 0 0 1 20" Properties=species:S:1:pos:R:3\nH 3 3 3\nH 4 4 4\n')
+    (d/'lj.txt').write_text('lj 1 H\n0 1 3\n')
+    (d/'graph.dat').write_text('UNITS LENGTH=A TIME=fs ENERGY=eV\nd: DISTANCE ATOMS=1,2\nb: RESTRAINT ARG=d AT=1 KAPPA=2\nPRINT ARG=d,b.bias FILE=CV STRIDE=1 FMT=%24.16e\n')
+    inp=('potential lj.txt\nvelocity 300 seed 27\ntime_step 0.25\nensemble pimd 4 280 340 100'+eco+
+         '\nplumed graph.dat 1 0 path_integral coordinate_mean path_checkpoint 4\ndump_beads 1 1 1\ndump_thermo 1\nrun 12\n')
+    (d/'run.in').write_text(inp)
+    subprocess.run([exe], cwd=d, capture_output=True, check=True)
+    th=np.loadtxt(d/'thermo.out')
+    np.testing.assert_allclose(th[:,0],280+5*np.arange(12))
+    r=tmp_path/'resume'
+    shutil.copytree(d,r)
+    for old,new in [('graph.dat.path.md.prev','graph.dat.path.md'),('graph.dat.path_prev.cpt','graph.dat.path.cpt')]:
+        shutil.copyfile(r/old,r/new)
+    (r/'run.in').write_text(inp.replace('1 0 path','1 1 path').replace('run 12','run 4'))
+    out=subprocess.run([exe],cwd=r,capture_output=True,text=True)
+    assert out.returncode==0, (out.stdout+out.stderr)[-2000:]
+    np.testing.assert_allclose(np.loadtxt(r/'thermo.out')[-4:],th[-4:],atol=1e-10,rtol=1e-10)
+    np.testing.assert_allclose(np.loadtxt(r/'CV'),np.loadtxt(d/'CV'),atol=1e-10,rtol=1e-10)
+    for b in range(4):
+        f=f'beads_dump_{b}.xyz'
+        assert (r/f).read_bytes().splitlines()[-16:]==(d/f).read_bytes().splitlines()[-16:]
+
+@pytest.mark.parametrize('angle,shift', [(0.0, (0,0,0)), (.46,(3.2,-4.1,1.7))])
+def test_skew_path_image_invariance(tmp_path, angle, shift):
+    """Compare the public CV with a lattice-coordinate reference in a rotated cell."""
+    exe=os.environ.get('GPUMD_PLUMED_EXECUTABLE')
+    if not exe:
+        pytest.skip('requires a PLUMED-enabled GPU executable')
+    rot=np.array([[np.cos(angle),-np.sin(angle),0],[np.sin(angle),np.cos(angle),0],[0,0,1]])
+    cell=np.array([[20.,0,0],[2,20,0],[-1,3,20]]) @ rot.T
+    xyz=(np.array([[.99,.25,.25],[.03,.26,.265]]) @ cell)+shift
+    atoms=''.join('H '+' '.join(str(v) for v in r)+' 1\n' for r in xyz)
+    r,_,_,cv,_=_run(exe,tmp_path/'run',4,.5,0,2,cell=' '.join(map(str,cell.flat)),atoms=atoms)
+    def mic(x):
+        s=x @ np.linalg.inv(cell)
+        return (s-np.rint(s)) @ cell
+    u=mic(r-r[:1]);c=r[:1]+u.mean(0)
+    q=c+.5*(u-u.mean(0))
+    d=np.linalg.norm(mic(q[:,1]-q[:,0]),axis=1).mean()
+    np.testing.assert_allclose(cv[-1],[d,d*d],atol=3e-6,rtol=3e-6)
+
+def test_open_box_path_pressure_rejected(tmp_path):
+    exe=os.environ.get('GPUMD_PLUMED_EXECUTABLE')
+    if not exe:
+        pytest.skip('requires a PLUMED-enabled executable')
+    (tmp_path/'model.xyz').write_text('2\nLattice="20 0 0 0 20 0 0 0 20" pbc="F F F" Properties=species:S:1:pos:R:3\nH 3 3 3\nH 4 4 4\n')
+    (tmp_path/'lj.txt').write_text('lj 1 H\n0 1 3\n')
+    (tmp_path/'graph.dat').write_text('d: DISTANCE ATOMS=1,2 NOPBC\n')
+    (tmp_path/'run.in').write_text('potential lj.txt\nvelocity 300 seed 27\ntime_step 0.25\nensemble pimd 4 300 300 100 0 0 0 100 100 100 20\nplumed graph.dat 1 0 path_integral coordinate_mean\nrun 1\n')
+    result=subprocess.run([exe],cwd=tmp_path,capture_output=True,text=True)
+    assert result.returncode!=0 and 'fully periodic' in result.stdout+result.stderr

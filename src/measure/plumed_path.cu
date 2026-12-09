@@ -65,6 +65,44 @@ static __global__ void gpu_pack_path(
   }
 }
 
+static __global__ void gpu_pack_triclinic_path(
+  Box box, int n, int p, bool centroid_only, double lambda, double** bead, double* packed)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  double mean[3] = {}, lo[3] = {}, hi[3] = {};
+  for (int b = 0; b < p; ++b) {
+    double s[3] = {};
+    for (int d = 0; d < 3; ++d) {
+      for (int j = 0; j < 3; ++j)
+        s[d] += box.cpu_h[9 + 3 * d + j] * (bead[b][j * n + i] - bead[0][j * n + i]);
+      if (box.pbc_x)
+        s[d] -= nearbyint(s[d]);
+      lo[d] = fmin(lo[d], s[d]);
+      hi[d] = fmax(hi[d], s[d]);
+    }
+    for (int d = 0; d < 3; ++d) {
+      double dx = 0;
+      for (int j = 0; j < 3; ++j)
+        dx += box.cpu_h[3 * d + j] * s[j];
+      mean[d] += dx / p;
+      if (!centroid_only)
+        packed[(d * p + b) * n + i] = lambda * dx;
+    }
+  }
+  const bool ambiguous =
+    box.pbc_x && (hi[0] - lo[0] >= 0.5 || hi[1] - lo[1] >= 0.5 || hi[2] - lo[2] >= 0.5);
+  for (int d = 0; d < 3; ++d) {
+    const double ref = ambiguous ? NAN : bead[0][d * n + i];
+    if (centroid_only)
+      packed[d * n + i] = ref + mean[d];
+    else
+      for (int b = 0; b < p; ++b)
+        packed[(d * p + b) * n + i] += ref + (1.0 - lambda) * mean[d];
+  }
+}
+
 static __global__ void gpu_pullback_path(
   int n, int p, bool centroid_only, double lambda, const double* gradient_force, double* kick)
 {
@@ -92,8 +130,8 @@ void PLUMED::prepare_path(Integrate& integrate, Atom& atom, Box& box)
     PRINT_INPUT_ERROR(
       "Path bias requires ensemble pimd, interval 1 and path_checkpoint for restart.");
   }
-  if (!box.is_orthogonal || box.pbc_x != box.pbc_y || box.pbc_y != box.pbc_z) {
-    PRINT_INPUT_ERROR("Path bias requires an orthogonal, fully periodic or nonperiodic box.");
+  if (box.pbc_x != box.pbc_y || box.pbc_y != box.pbc_z) {
+    PRINT_INPUT_ERROR("Path bias requires an fully periodic or nonperiodic box.");
   }
   beads = integrate.get_number_of_beads();
   physical_atoms = atom.number_of_atoms;
@@ -105,12 +143,11 @@ void PLUMED::prepare_path(Integrate& integrate, Atom& atom, Box& box)
   n_atom = physical_atoms * (path_mode == PathMode::coordinate_mean ? 1 : beads);
   path_work.resize(3 * n_atom);
   path_kick.resize(3 * physical_atoms * beads);
-  isotropic_path = integrate.get_num_target_pressure_components() == 1;
+  variable_cell = integrate.get_num_target_pressure_components() > 0;
+  if (variable_cell && !box.pbc_x)
+    PRINT_INPUT_ERROR("Path pressure control requires a fully periodic box.");
   bead_positions = integrate.bind_path_bias(
-    path_kick.data(),
-    damping_steps,
-    isotropic_path ? &isotropic_virial : nullptr,
-    ensemble_settings);
+    path_kick.data(), damping_steps, variable_cell ? bias_virial : nullptr, ensemble_settings);
 }
 
 void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use_saved_positions)
@@ -118,8 +155,13 @@ void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use
   const dim3 grid((physical_atoms + 127) / 128, 3);
   const bool centroid_only = path_mode == PathMode::coordinate_mean;
   if (!use_saved_positions) {
-    gpu_pack_path<<<grid, 128>>>(
-      box, physical_atoms, beads, centroid_only, contraction, bead_positions, path_work.data());
+    if (box.is_orthogonal) {
+      gpu_pack_path<<<grid, 128>>>(
+        box, physical_atoms, beads, centroid_only, contraction, bead_positions, path_work.data());
+    } else {
+      gpu_pack_triclinic_path<<<grid.x, 128>>>(
+        box, physical_atoms, beads, centroid_only, contraction, bead_positions, path_work.data());
+    }
     GPU_CHECK_KERNEL
     path_work.copy_to_host(cpu_q_vector.data());
   }
@@ -129,7 +171,7 @@ void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use
   }
   std::fill(cpu_f_vector.begin(), cpu_f_vector.end(), 0.0);
   std::fill(cpu_v_vector.begin(), cpu_v_vector.end(), 0.0);
-  if (!use_saved_positions || !isotropic_path)
+  if (!use_saved_positions || !variable_cell)
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j)
         cpu_b_vector[3 * i + j] = box.pbc_x ? box.cpu_h[3 * j + i] : 0.0;
@@ -167,27 +209,37 @@ void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use
     if (!std::isfinite(f))
       PRINT_INPUT_ERROR("Nonfinite PLUMED force in path bias.");
   }
-  if (isotropic_path) {
+  if (variable_cell) {
     // PLUMED differentiates an affine deformation of all virtual atoms and the cell.
     // GPUMD scales only each atomic centroid. Remove the internal displacement work.
-    double trace = -(cpu_v_vector[0] + cpu_v_vector[4] + cpu_v_vector[8]);
-    if (!centroid_only && contraction != 0.0) {
-      for (int d = 0; d < 3; ++d)
-        for (int i = 0; i < physical_atoms; ++i) {
-          const int base = d * n_atom + i;
-          double mean = 0.0;
-          for (int b = 0; b < beads; ++b)
-            mean += cpu_q_vector[base + b * physical_atoms];
-          mean /= beads;
-          for (int b = 0; b < beads; ++b) {
-            const int j = base + b * physical_atoms;
-            trace -= (cpu_q_vector[j] - mean) * cpu_f_vector[j];
-          }
-        }
+    const int row[6] = {0, 1, 2, 0, 0, 1}, col[6] = {0, 1, 2, 1, 2, 2};
+    for (int j = 0; j < 6; ++j) {
+      const int a = row[j], b = col[j];
+      bias_virial[j] = -0.5 * (cpu_v_vector[3 * a + b] + cpu_v_vector[3 * b + a]);
     }
-    if (!std::isfinite(trace))
-      PRINT_INPUT_ERROR("Nonfinite isotropic PLUMED bias virial.");
-    isotropic_virial = trace / 3.0;
+    if (!centroid_only && contraction != 0.0) {
+      for (int i = 0; i < physical_atoms; ++i) {
+        double c[3] = {};
+        for (int d = 0; d < 3; ++d) {
+          for (int b = 0; b < beads; ++b)
+            c[d] += cpu_q_vector[d * n_atom + b * physical_atoms + i];
+          c[d] /= beads;
+        }
+        for (int b = 0; b < beads; ++b) {
+          double u[3], f[3];
+          for (int d = 0; d < 3; ++d) {
+            const int k = d * n_atom + b * physical_atoms + i;
+            u[d] = cpu_q_vector[k] - c[d];
+            f[d] = cpu_f_vector[k];
+          }
+          for (int j = 0; j < 6; ++j)
+            bias_virial[j] -= 0.5 * (u[row[j]] * f[col[j]] + u[col[j]] * f[row[j]]);
+        }
+      }
+    }
+    for (double v : bias_virial)
+      if (!std::isfinite(v))
+        PRINT_INPUT_ERROR("Nonfinite path bias virial.");
   }
   path_work.copy_from_host(cpu_f_vector.data());
   gpu_pullback_path<<<grid, 128>>>(

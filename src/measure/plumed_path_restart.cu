@@ -14,7 +14,7 @@
 */
 
 /*----------------------------------------------------------------------------80
-Paired GPUMD and PLUMED checkpoints for same-build, fixed-cell PIMD.
+Paired GPUMD and PLUMED checkpoints for same-build path integration.
 
 Major contributors:
   Pengchao Zhang: Initial implementation.
@@ -83,9 +83,13 @@ void PLUMED::checkpoint_path(
   hash_bytes(signature, &time_step, sizeof(time_step));
   double temperature = integrate.get_temperature2();
   hash_bytes(signature, &temperature, sizeof(temperature));
+  if (ramp_length) {
+    double t0 = integrate.get_temperature1();
+    hash_bytes(signature, &t0, sizeof(t0));
+  }
   if (!ensemble_settings.empty())
     hash_bytes(signature, ensemble_settings.data(), ensemble_settings.size() * sizeof(double));
-  if (!isotropic_path)
+  if (!variable_cell)
     hash_bytes(signature, box.cpu_h, 9 * sizeof(double));
   hash_bytes(signature, &box.pbc_x, sizeof(box.pbc_x));
   hash_bytes(signature, atom.cpu_mass.data(), atom.cpu_mass.size() * sizeof(double));
@@ -100,9 +104,9 @@ void PLUMED::checkpoint_path(
 #endif
   hash_bytes(signature, &toolkit, sizeof(toolkit));
   Digest expected = signature;
-  char magic[] = "GPUMD-PLUMED-PATH-3";
+  char magic[] = "GPUMD-PLUMED-PATH-4";
   bytes(magic, sizeof(magic));
-  if (std::memcmp(magic, "GPUMD-PLUMED-PATH-3", sizeof(magic)) != 0)
+  if (std::memcmp(magic, "GPUMD-PLUMED-PATH-4", sizeof(magic)) != 0)
     PRINT_INPUT_ERROR("Unrecognized engine path checkpoint format.");
   bytes(&signature, sizeof(signature));
   if (signature != expected)
@@ -110,6 +114,12 @@ void PLUMED::checkpoint_path(
       "Path checkpoint mismatch: kernel state, graph, atoms, box, parameters or toolkit.");
   bytes(&absolute_step, sizeof(absolute_step));
   bytes(&checkpoint_time, sizeof(checkpoint_time));
+  if (ramp_length) {
+    bytes(&ramp_length, sizeof(ramp_length));
+    bytes(&ramp_force_temperature, sizeof(ramp_force_temperature));
+    if (ramp_length <= 0 || absolute_step > ramp_length)
+      PRINT_INPUT_ERROR("Invalid path ramp checkpoint.");
+  }
   if (absolute_step < 0)
     PRINT_INPUT_ERROR("Invalid checkpoint step.");
   std::vector<unsigned char> rng;
@@ -117,7 +127,7 @@ void PLUMED::checkpoint_path(
   integrate.path_rng_state(rng, false);
   if (!rng.empty())
     bytes(rng.data(), rng.size());
-  if (isotropic_path) {
+  if (variable_cell) {
     // End-of-step cell is already rescaled. Replay PLUMED with the force-evaluation cell.
     bytes(box.cpu_h, 9 * sizeof(double));
     bytes(cpu_b_vector.data(), 9 * sizeof(double));
@@ -160,7 +170,7 @@ void PLUMED::checkpoint_path(
       std::fread(&recorded, sizeof(recorded), 1, f) != 1 || recorded != payload ||
       std::fgetc(f) != EOF)
       PRINT_INPUT_ERROR("Corrupt or mismatched engine path checkpoint.");
-    if (isotropic_path)
+    if (variable_cell)
       box.get_inverse();
     integrate.path_rng_state(rng, true);
     std::fclose(f);

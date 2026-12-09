@@ -37,7 +37,7 @@ public:
   double** bind_path_bias(
     double* forces,
     double& damping_steps,
-    const double* isotropic_virial,
+    const double* bias_virial,
     std::vector<double>& settings);
   void path_rng_state(std::vector<unsigned char>& state, bool restore);
 
@@ -69,7 +69,7 @@ public:
     Force& force) override;
 
 private:
-  const double* path_isotropic_virial = nullptr;
+  const double* path_bias_virial = nullptr;
   SVR_Gaussian_Cache path_gaussian;
   const double* path_bias_force = nullptr; // Borrowed from the active PLUMED action.
 
