@@ -24,7 +24,7 @@ Major contributors:
   Jiahui Liu: Short-range ZBL repulsion.
   Jiuyang Shi: Temperature-dependent NEP models.
   Denan Li: Reuse of GPU buffers for small-cell NEP evaluation.
-  Pengchao Zhang: CUDA kernel selection for small systems with a common descriptor shape.
+  Pengchao Zhang: Small-cell kernel specialization and device-aware work distribution.
   Zaixu Duan: Additional four-body NEP descriptors.
   Yixin Deng: Fixed integer overflow in large-system array indexing.
   Erik Fransson: Increased NEP descriptor limits.
@@ -82,6 +82,13 @@ void NEP::initialize_dftd3(const RunInput& run_input)
 
 NEP::NEP(const char* file_potential, const int num_atoms, const RunInput& run_input)
 {
+  int device;
+  gpuDeviceProp device_properties;
+  CHECK(gpuGetDevice(&device));
+  CHECK(gpuGetDeviceProperties(&device_properties, device));
+  multiprocessors = device_properties.multiProcessorCount;
+  warp_size = device_properties.warpSize;
+
   std::ifstream input(file_potential);
   if (!input.is_open()) {
     const std::string error = "Cannot open potential file " + std::string(file_potential) + ".";
@@ -927,7 +934,7 @@ void NEP::compute_small_box(
   GPU_Vector<double>& force_per_atom,
   GPU_Vector<double>& virial_per_atom)
 {
-  // Keep the general launch for other model shapes and larger systems.
+  // Constant loop bounds are independent of the device-dependent work distribution.
 #ifdef USE_HIP
   constexpr bool fixed_shape = false;
 #else
@@ -936,14 +943,25 @@ void NEP::compute_small_box(
     paramb.n_max_angular == small_box_order && paramb.basis_size_radial == small_box_basis &&
     paramb.basis_size_angular == small_box_basis && paramb.L_max == small_box_l_max;
 #endif
-  const int BLOCK_SIZE = fixed_shape ? 16 : 64;
+  // When the atom grid underfills the device, expose independent descriptor orders
+  // and neighbors. Each logical row still uses the model's own cutoffs and orders.
+  const int atoms = N2 - N1;
+  const int small_block = warp_size / 2;
+  const bool split_orders = atoms > 0 && (atoms - 1) / small_block + 1 < multiprocessors;
+  const int BLOCK_SIZE = split_orders ? small_block : (fixed_shape ? 16 : 64);
   const int N = type.size();
   const int grid_size = (N2 - N1 - 1) / BLOCK_SIZE + 1;
 
   const int big_neighbor_size = 2000;
   const int size_x12 = type.size() * big_neighbor_size;
 
-  find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>(
+  // A shorter block spreads the serial neighbor searches over more multiprocessors.
+  int neighbor_block = BLOCK_SIZE;
+  if (split_orders) {
+    while (neighbor_block > 1 && (atoms - 1) / (neighbor_block / 2) + 1 <= multiprocessors)
+      neighbor_block /= 2;
+  }
+  find_neighbor_list_small_box<<<(N2 - N1 - 1) / neighbor_block + 1, neighbor_block>>>(
     paramb,
     N,
     N1,
@@ -994,7 +1012,8 @@ void NEP::compute_small_box(
   auto find_descriptor_small_box_kernel = fixed_shape
                                             ? find_descriptor_small_box<use_temperature, true>
                                             : find_descriptor_small_box<use_temperature, false>;
-  find_descriptor_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
+  const dim3 descriptor_grid(grid_size, split_orders ? paramb.n_max_angular + 2 : 1);
+  find_descriptor_small_box_kernel<<<descriptor_grid, BLOCK_SIZE>>>(
     temperature,
     paramb,
     annmb,
@@ -1018,9 +1037,27 @@ void NEP::compute_small_box(
     nep_data.sum_fxyz.data());
   GPU_CHECK_KERNEL
 
+  if (split_orders) {
+    apply_small_box_site_energies<use_temperature><<<grid_size, BLOCK_SIZE>>>(
+      temperature,
+      annmb,
+      paramb.n_max_radial + 1 + paramb.dim_angular,
+      N,
+      N1,
+      N2,
+      type.data(),
+      potential_per_atom.data(),
+      nep_data.Fp.data());
+    GPU_CHECK_KERNEL
+  }
+
+  // Small atom grids expose additional parallelism along each neighbor list.
+  const int force_rows = split_orders ? (multiprocessors - 1) / grid_size + 1 : 1;
+  const dim3 force_grid(grid_size, force_rows);
+
   auto find_force_radial_small_box_kernel =
     fixed_shape ? find_force_radial_small_box<true> : find_force_radial_small_box<false>;
-  find_force_radial_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
+  find_force_radial_small_box_kernel<<<force_grid, BLOCK_SIZE>>>(
     paramb,
     annmb,
     N,
@@ -1041,7 +1078,7 @@ void NEP::compute_small_box(
 
   auto find_force_angular_small_box_kernel =
     fixed_shape ? find_force_angular_small_box<true> : find_force_angular_small_box<false>;
-  find_force_angular_small_box_kernel<<<grid_size, BLOCK_SIZE>>>(
+  find_force_angular_small_box_kernel<<<force_grid, BLOCK_SIZE>>>(
     paramb,
     annmb,
     N,

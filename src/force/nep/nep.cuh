@@ -131,6 +131,8 @@ public:
   const GPU_Vector<int>& get_NL_radial_ptr();
 
 private:
+  int multiprocessors;
+  int warp_size;
   ParaMB paramb;
   ANN annmb;
   ZBL zbl;

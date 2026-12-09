@@ -4,10 +4,14 @@ Parametrized over `structure` x `model_type` (see conftest.py); `calculator` alw
 GPUNEP -- these checks validate GPUMD's own self-consistency under geometric transforms, not
 agreement with an independent implementation.
 """
+import subprocess
+
 import numpy as np
 import pytest
+from ase.io import read, write
 
-from conftest import GPU_TRANSFORM_ENERGY_TOLERANCE, GPU_TRANSFORM_FORCE_TOLERANCE, approx_tol
+from conftest import (GPU_TRANSFORM_ENERGY_TOLERANCE, GPU_TRANSFORM_FORCE_TOLERANCE,
+                      MODELS_DIR, STRUCTURES_DIR, TOLERANCES, approx_tol)
 
 RNG_SEED = 7
 
@@ -115,3 +119,35 @@ def test_lattice_vector_shift_invariance(structure, structure_name, calculator):
     energy_after = shifted.get_potential_energy()
 
     assert energy_after == approx_tol(energy_before, GPU_TRANSFORM_ENERGY_TOLERANCE)
+
+
+@pytest.mark.parametrize('structure_file,model_file,repeats', [
+    ('C-nat16-rattled.xyz', 'nep_C.txt', (2, 2, 2)),
+    ('water-nat63-from-md.xyz', 'nep_water.txt', (2, 2, 3)),
+])
+def test_nep_periodic_supercell(structure_file, model_file, repeats, gpumd_command, tmp_path):
+    """Periodic replication preserves mean site energy, atomic forces and virial density.
+
+    The skew carbon cell exercises periodic images at both sizes. The repeated
+    water cell crosses the threshold for the large-cell neighbor list.
+    """
+    unit = read(STRUCTURES_DIR / structure_file)
+    frames = []
+    for name, atoms in [('unit', unit), ('supercell', unit.repeat(repeats))]:
+        work = tmp_path / name
+        work.mkdir()
+        write(work / 'model.xyz', atoms, columns=['symbols', 'positions'])
+        (work / 'nep.txt').symlink_to(MODELS_DIR / model_file)
+        (work / 'run.in').write_text(
+            'potential nep.txt\nvelocity 300 seed 17\nensemble nve\ntime_step 0\n'
+            'dump_xyz 1 frame.xyz precision double force potential virial\nrun 1\n')
+        subprocess.run([gpumd_command], cwd=work, check=True)
+        frames.append(read(work / 'frame.xyz'))
+
+    small, large = frames
+    assert large.get_potential_energy() / len(large) == approx_tol(
+        small.get_potential_energy() / len(small), GPU_TRANSFORM_ENERGY_TOLERANCE)
+    copies = large.get_forces().reshape(-1, len(small), 3)
+    assert np.allclose(copies, small.get_forces(), **GPU_TRANSFORM_FORCE_TOLERANCE)
+    virials = [frame.arrays['virial'].sum(axis=0) / frame.get_volume() for frame in frames]
+    assert np.allclose(*virials, **TOLERANCES['virial'])

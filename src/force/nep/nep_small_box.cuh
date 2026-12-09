@@ -17,7 +17,7 @@
 Small-box NEP kernels.
 Major contributors:
   Zheyong Fan: Initial implementation.
-  Pengchao Zhang: Compile-time descriptor bounds for small-cell evaluation.
+  Pengchao Zhang: Specialized bounds and parallel descriptor and force evaluation for small cells.
 ------------------------------------------------------------------------------*/
 
 #include "model/box.cuh"
@@ -141,6 +141,67 @@ static __device__ __forceinline__ void set_small_box_shape(NEP::ParaMB& paramb)
   }
 }
 
+template <bool use_temperature>
+static __device__ __forceinline__ void small_box_site_energy(
+  float temperature,
+  const NEP::ANN& annmb,
+  int type,
+  int N,
+  int n1,
+  float* q,
+  double* g_pe,
+  float* g_Fp)
+{
+  if (use_temperature) {
+    q[annmb.dim - 1] = temperature;
+  }
+
+  // normalize descriptor
+  for (int d = 0; d < annmb.dim; ++d) {
+    q[d] = q[d] * annmb.q_scaler[d];
+  }
+
+  // get energy and energy gradient
+  float F = 0.0f, Fp[MAX_DIM] = {0.0f};
+
+  apply_ann_one_layer(
+    annmb.dim,
+    annmb.num_neurons1,
+    annmb.w0[type],
+    annmb.b0[type],
+    annmb.w1[type],
+    annmb.b1,
+    q,
+    F,
+    Fp);
+  g_pe[n1] += double(F) + annmb.energy_reference[type];
+
+  for (int d = 0; d < annmb.dim; ++d) {
+    g_Fp[d * N + n1] = Fp[d] * annmb.q_scaler[d];
+  }
+}
+
+template <bool use_temperature>
+static __global__ void apply_small_box_site_energies(
+  float temperature,
+  NEP::ANN annmb,
+  int dimensions,
+  int N,
+  int N1,
+  int N2,
+  const int* g_type,
+  double* g_pe,
+  float* g_Fp)
+{
+  const int n1 = N1 + blockIdx.x * blockDim.x + threadIdx.x;
+  if (n1 < N2) {
+    float q[MAX_DIM] = {};
+    for (int d = 0; d < dimensions; ++d)
+      q[d] = g_Fp[d * N + n1];
+    small_box_site_energy<use_temperature>(temperature, annmb, g_type[n1], N, n1, q, g_pe, g_Fp);
+  }
+}
+
 template <bool use_temperature, bool fixed_shape>
 static __global__ void find_descriptor_small_box(
   const float temperature,
@@ -171,32 +232,43 @@ static __global__ void find_descriptor_small_box(
     int t1 = g_type[n1];
     float q[MAX_DIM] = {0.0f};
 
-    // get radial descriptors
-    for (int i1 = 0; i1 < g_NN_radial[n1]; ++i1) {
-      int index = i1 * N + n1;
-      int n2 = g_NL_radial[index];
-      float r12[3] = {g_x12_radial[index], g_y12_radial[index], g_z12_radial[index]};
-      float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
-      float fc12;
-      int t2 = g_type[n2];
-      float rc = (paramb.rc_radial[t1] + paramb.rc_radial[t2]) * 0.5f;
-      float rcinv = 1.0f / rc;
-      find_fc(rc, rcinv, d12, fc12);
-      float fn12[MAX_NUM_N];
-      find_fn(paramb.basis_size_radial, rcinv, d12, fc12, fn12);
-      for (int n = 0; n <= paramb.n_max_radial; ++n) {
-        float gn12 = 0.0f;
-        for (int k = 0; k <= paramb.basis_size_radial; ++k) {
-          int c_index = get_c_index(
-            t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
-          gn12 += fn12[k] * annmb.c_type_pair[c_index];
+    // Row zero computes radial descriptors when other rows handle angular orders.
+    const bool split_orders = gridDim.y > 1;
+    if (!split_orders || blockIdx.y == 0) {
+      for (int i1 = 0; i1 < g_NN_radial[n1]; ++i1) {
+        int index = i1 * N + n1;
+        int n2 = g_NL_radial[index];
+        float r12[3] = {g_x12_radial[index], g_y12_radial[index], g_z12_radial[index]};
+        float d12 = sqrt(r12[0] * r12[0] + r12[1] * r12[1] + r12[2] * r12[2]);
+        float fc12;
+        int t2 = g_type[n2];
+        float rc = (paramb.rc_radial[t1] + paramb.rc_radial[t2]) * 0.5f;
+        float rcinv = 1.0f / rc;
+        find_fc(rc, rcinv, d12, fc12);
+        float fn12[MAX_NUM_N];
+        find_fn(paramb.basis_size_radial, rcinv, d12, fc12, fn12);
+        for (int n = 0; n <= paramb.n_max_radial; ++n) {
+          float gn12 = 0.0f;
+          for (int k = 0; k <= paramb.basis_size_radial; ++k) {
+            int c_index = get_c_index(
+              t1 * paramb.num_types + t2, n, k, paramb.n_max_radial, paramb.basis_size_radial);
+            gn12 += fn12[k] * annmb.c_type_pair[c_index];
+          }
+          q[n] += gn12;
         }
-        q[n] += gn12;
+      }
+
+      if (split_orders) {
+        for (int d = 0; d <= paramb.n_max_radial; ++d)
+          g_Fp[d * N + n1] = q[d];
+        return;
       }
     }
 
     // get angular descriptors
-    for (int n = 0; n <= paramb.n_max_angular; ++n) {
+    const int first_order = split_orders ? static_cast<int>(blockIdx.y) - 1 : 0;
+    const int end_order = split_orders ? first_order + 1 : paramb.n_max_angular + 1;
+    for (int n = first_order; n < end_order; ++n) {
       float s[NUM_OF_ABC] = {0.0f};
       for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
         int index = i1 * N + n1;
@@ -238,27 +310,17 @@ static __global__ void find_descriptor_small_box(
       for (int abc = 0; abc < (paramb.L_max + 1) * (paramb.L_max + 1) - 1; ++abc) {
         g_sum_fxyz[(n * ((paramb.L_max + 1) * (paramb.L_max + 1) - 1) + abc) * N + n1] = s[abc];
       }
+      if (split_orders) {
+        // This array holds descriptors until the site-energy kernel writes their derivatives.
+        for (int l = 0; l < paramb.num_L; ++l) {
+          const int d = paramb.n_max_radial + 1 + l * (paramb.n_max_angular + 1) + n;
+          g_Fp[d * N + n1] = q[d];
+        }
+      }
     }
 
-    if (use_temperature) {
-      q[annmb.dim - 1] = temperature;
-    }
-
-    // normalize descriptor
-    for (int d = 0; d < annmb.dim; ++d) {
-      q[d] = q[d] * annmb.q_scaler[d];
-    }
-
-    // get energy and energy gradient
-    float F = 0.0f, Fp[MAX_DIM] = {0.0f};
-
-    apply_ann_one_layer(
-      annmb.dim, annmb.num_neurons1, annmb.w0[t1], annmb.b0[t1], annmb.w1[t1], annmb.b1, q, F, Fp);
-    g_pe[n1] += double(F) + annmb.energy_reference[t1];
-
-    for (int d = 0; d < annmb.dim; ++d) {
-      g_Fp[d * N + n1] = Fp[d] * annmb.q_scaler[d];
-    }
+    if (!split_orders)
+      small_box_site_energy<use_temperature>(temperature, annmb, t1, N, n1, q, g_pe, g_Fp);
   }
 }
 
@@ -285,7 +347,7 @@ static __global__ void find_force_radial_small_box(
   int n1 = blockIdx.x * blockDim.x + threadIdx.x + N1;
   if (n1 < N2) {
     int t1 = g_type[n1];
-    for (int i1 = 0; i1 < g_NN[n1]; ++i1) {
+    for (int i1 = blockIdx.y; i1 < g_NN[n1]; i1 += gridDim.y) {
       int index = i1 * N + n1;
       int n2 = g_NL[index];
       int t2 = g_type[n2];
@@ -392,7 +454,7 @@ static __global__ void find_force_angular_small_box(
 
     int t1 = g_type[n1];
 
-    for (int i1 = 0; i1 < g_NN_angular[n1]; ++i1) {
+    for (int i1 = blockIdx.y; i1 < g_NN_angular[n1]; i1 += gridDim.y) {
       int index = i1 * N + n1;
       int n2 = g_NL_angular[n1 + N * i1];
       float r12[3] = {g_x12[index], g_y12[index], g_z12[index]};
