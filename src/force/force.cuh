@@ -62,6 +62,7 @@ public:
     int* position_image = nullptr);
 
   void compute(Box& box, Atom& atom, const std::vector<Group>& group);
+  void compute_beads(Box& box, Atom& atom, const std::vector<Group>& group);
 
   const GPU_Vector<double>& prepare_observer_positions(Box& box, const Atom& atom);
 
@@ -116,6 +117,11 @@ private:
   bool has_non_nep = false;
 #ifndef GPUMD_WPE_ENABLED
   bool is_short_range_nep_ = false;
+  struct BeadDevice;
+  std::vector<std::unique_ptr<BeadDevice>> bead_devices;
+  bool bead_parallel = false;
+  void
+  initialize_bead_devices(const std::string& filename, int n, const RunInput& input, int devices);
 #endif
   std::string multiple_potentials_mode_ = "observe"; // "observe" or "average"
 

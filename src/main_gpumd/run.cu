@@ -18,7 +18,7 @@ Run simulation according to the inputs in the run.in file.
 
 Major contributors:
   Zheyong Fan: Initial implementation.
-  Pengchao Zhang: Connected the simulation clock to path restart.
+  Pengchao Zhang: Connected path restart and bead force dispatch.
 ------------------------------------------------------------------------------*/
 
 #include "cohesive.cuh"
@@ -199,18 +199,7 @@ void Run::execute_run_in(const RunInput& run_input)
 void Run::compute_force()
 {
   if (is_pimd(integrate.get_type())) {
-    for (int k = 0; k < integrate.get_number_of_beads(); ++k) {
-      force.compute(
-        box,
-        atom.position_beads[k],
-        atom.type,
-        group,
-        atom.potential_beads[k],
-        atom.force_beads[k],
-        atom.virial_beads[k],
-        atom.velocity_beads[k],
-        atom.mass);
-    }
+    force.compute_beads(box, atom, group);
   } else {
     force.compute(box, atom, group);
   }

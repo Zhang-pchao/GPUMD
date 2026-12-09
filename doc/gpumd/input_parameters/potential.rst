@@ -46,6 +46,19 @@ of standard NEP, temperature-dependent NEP, and ``nep_spin`` models. For ordinar
 currently use the single-GPU implementation in ``gpumd``; see :ref:`Long-range models <nep_long_range_models>` for their boundary conditions and usage.
 With :ref:`multi_replica <kw_multi_replica>`, complete replicas are assigned to GPUs and the partition-direction parameter is not supported.
 
+A PIMD run with one ordinary short-range NEP may partition complete beads::
+
+  potential <potential_filename> beads
+
+The bead index modulo the number of active GPUs determines the force device.
+Each participating GPU uses the same single-device NEP evaluator. One GPU
+retains the integrator and any PLUMED bias. No MPI partitions are needed.
+With one visible GPU this evaluates all beads locally. This option works
+with ordinary and Eco-PIMD, RPMD and TRPMD. Other potential types, DFT-D3
+and multiple potentials are unsupported in this mode. A classical segment
+uses the first device. Benchmark the complete path on the intended hardware,
+particularly when transfers between devices are expensive.
+
 Output
 ------
 

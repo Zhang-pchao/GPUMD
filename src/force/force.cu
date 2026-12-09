@@ -18,6 +18,7 @@ Major contributors:
   Zheyong Fan: Initial implementation.
   Eric Lindgren: Multiple-potential evaluation and averaging.
   Paul Erhart: Corrected potential dispatch for observer calculations.
+  Pengchao Zhang: Added opt-in NEP bead partitioning.
 ------------------------------------------------------------------------------*/
 
 #ifdef USE_DEEPMD
@@ -61,10 +62,6 @@ Major contributors:
 #include <cstring>
 #include <fstream>
 #include <vector>
-
-Force::Force(void) {}
-
-Force::~Force() = default;
 
 std::unique_ptr<Potential> Force::create_potential(
   const std::vector<std::string>& tokens,
@@ -130,6 +127,10 @@ std::unique_ptr<Potential> Force::create_potential(
     CHECK(gpuGetDeviceCount(&num_gpus));
 #ifdef ZHEYONG
     num_gpus = 3;
+#endif
+#ifndef GPUMD_WPE_ENABLED
+    if (bead_parallel)
+      num_gpus = 1;
 #endif
     if (num_gpus == 1) {
       potential.reset(new NEP(tokens[1].c_str(), number_of_atoms, run_input));
@@ -258,6 +259,16 @@ void Force::parse_potential(
       PRINT_INPUT_ERROR("NEP model name is too long.");
     }
     std::strcpy(potential_name, model.c_str());
+  }
+  if (bead_parallel)
+    PRINT_INPUT_ERROR("Bead parallelism requires a single potential.");
+  if (num_param == 3 && tokens[2] == "beads") {
+    if (!potentials.empty() || strcmp(potential_name, "nep") != 0 || run_input.contains("dftd3"))
+      PRINT_INPUT_ERROR("Bead parallelism requires one short-range NEP.");
+    bead_parallel = true;
+    int count = 0;
+    CHECK(gpuGetDeviceCount(&count));
+    initialize_bead_devices(tokens[1], number_of_atoms, run_input, count);
   }
   bool is_nep = false;
   std::unique_ptr<Potential> potential = create_potential(

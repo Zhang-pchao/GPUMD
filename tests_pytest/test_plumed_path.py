@@ -372,6 +372,42 @@ def test_interrupted_temperature_ramp(tmp_path, eco):
         f=f'beads_dump_{b}.xyz'
         assert (r/f).read_bytes().splitlines()[-16:]==(d/f).read_bytes().splitlines()[-16:]
 
+def test_parallel_nep_beads_from_checkpoint(tmp_path):
+    """Compare one device and the allocation on a common, non-collapsed ring."""
+    import shutil
+    from conftest import MODELS_DIR, STRUCTURES_DIR
+    dev=os.environ.get('CUDA_VISIBLE_DEVICES','').split(',')
+    exe=os.environ.get('GPUMD_PLUMED_EXECUTABLE')
+    if not exe or len(dev)<2:
+        pytest.skip('requires at least two allocated GPUs and a PLUMED-enabled executable')
+    source=tmp_path/'source'
+    source.mkdir()
+    shutil.copy(STRUCTURES_DIR/'C-nat16-rattled.xyz',source/'model.xyz')
+    shutil.copy(MODELS_DIR/'nep_C.txt',source/'nep.txt')
+    (source/'graph.dat').write_text('UNITS LENGTH=A ENERGY=eV TIME=fs\nd: DISTANCE ATOMS=1,2\nb: RESTRAINT ARG=d AT=1 KAPPA=0.5\nPRINT ARG=d,b.bias FILE=CV STRIDE=1 FMT=%24.16e\n')
+    inp=('potential nep.txt\nvelocity 300 seed 241\nensemble pimd 6 300 300 100\n'
+         'time_step 0.1\nplumed graph.dat 1 0 path_integral coordinate_mean path_checkpoint 4\n'
+         'dump_beads 1 1 1\ndump_thermo 1\nrun 12\n')
+    def run(d,deck,ids):
+        (d/'run.in').write_text(deck)
+        result=subprocess.run([exe],cwd=d,env=dict(os.environ,CUDA_VISIBLE_DEVICES=','.join(ids)),
+                              capture_output=True,text=True)
+        assert result.returncode==0, (result.stdout+result.stderr)[-2500:]
+    run(source,inp,dev[:1])
+    restarted=inp.replace('1 0 path','1 1 path').replace('run 12','run 3')
+    for arm,ids in [('serial',dev[:1]),('parallel',dev)]:
+        d=tmp_path/arm
+        shutil.copytree(source,d)
+        run(d,restarted if arm=='serial' else restarted.replace('potential nep.txt','potential nep.txt beads'),ids)
+    for f in ['CV','thermo.out']:
+        np.testing.assert_allclose(np.loadtxt(tmp_path/'serial'/f),np.loadtxt(tmp_path/'parallel'/f),atol=3e-5,rtol=2e-5)
+    for b in range(6):
+        def fields(arm):
+            rows=(tmp_path/arm/f'beads_dump_{b}.xyz').read_text().splitlines()
+            n=int(rows[0])
+            return np.array([[float(v) for v in l.split()[1:]] for j,l in enumerate(rows) if j%(n+2)>=2])
+        np.testing.assert_allclose(fields('serial'),fields('parallel'),atol=3e-5,rtol=2e-5)
+
 @pytest.mark.parametrize('angle,shift', [(0.0, (0,0,0)), (.46,(3.2,-4.1,1.7))])
 def test_skew_path_image_invariance(tmp_path, angle, shift):
     """Compare the public CV with a lattice-coordinate reference in a rotated cell."""
