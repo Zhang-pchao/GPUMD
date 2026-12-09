@@ -97,6 +97,9 @@ protected:
   GPU_Vector<double> path_kick;
   std::string potential_file;
   double damping_steps = 0;
+  bool isotropic_path = false;
+  double isotropic_virial = 0.0;
+  std::vector<double> ensemble_settings;
   double checkpoint_time = 0.0;
   int checkpoint_stride = 0, start_step = 0, final_step = 0;
   std::vector<double> saved_position, saved_force, saved_kick;

@@ -81,9 +81,12 @@ void PLUMED::checkpoint_path(
   hash_bytes(signature, &path_mode, sizeof(path_mode));
   hash_bytes(signature, &contraction, sizeof(contraction));
   hash_bytes(signature, &time_step, sizeof(time_step));
-  double temperature = integrate.get_temperature1();
+  double temperature = integrate.get_temperature2();
   hash_bytes(signature, &temperature, sizeof(temperature));
-  hash_bytes(signature, box.cpu_h, 9 * sizeof(double));
+  if (!ensemble_settings.empty())
+    hash_bytes(signature, ensemble_settings.data(), ensemble_settings.size() * sizeof(double));
+  if (!isotropic_path)
+    hash_bytes(signature, box.cpu_h, 9 * sizeof(double));
   hash_bytes(signature, &box.pbc_x, sizeof(box.pbc_x));
   hash_bytes(signature, atom.cpu_mass.data(), atom.cpu_mass.size() * sizeof(double));
   for (int i = 0; i < physical_atoms; ++i) {
@@ -112,7 +115,13 @@ void PLUMED::checkpoint_path(
   std::vector<unsigned char> rng;
   // Obtain the expected size from this integrator, never from untrusted file data.
   integrate.path_rng_state(rng, false);
-  bytes(rng.data(), rng.size());
+  if (!rng.empty())
+    bytes(rng.data(), rng.size());
+  if (isotropic_path) {
+    // End-of-step cell is already rescaled. Replay PLUMED with the force-evaluation cell.
+    bytes(box.cpu_h, 9 * sizeof(double));
+    bytes(cpu_b_vector.data(), 9 * sizeof(double));
+  }
   const size_t bead_size = 3u * physical_atoms;
   std::vector<double> field(bead_size);
   if (reading) {
@@ -151,6 +160,8 @@ void PLUMED::checkpoint_path(
       std::fread(&recorded, sizeof(recorded), 1, f) != 1 || recorded != payload ||
       std::fgetc(f) != EOF)
       PRINT_INPUT_ERROR("Corrupt or mismatched engine path checkpoint.");
+    if (isotropic_path)
+      box.get_inverse();
     integrate.path_rng_state(rng, true);
     std::fclose(f);
   } else {

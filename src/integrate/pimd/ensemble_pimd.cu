@@ -42,6 +42,8 @@ Major contributors:
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <type_traits>
 #include <utility>
 
 void Ensemble_PIMD::initialize_rng()
@@ -55,6 +57,7 @@ void Ensemble_PIMD::initialize_rng()
 
 Ensemble_PIMD::Ensemble_PIMD(const std::vector<std::string>& tokens, const Box& box)
 {
+  temperature_coupling = 1.0; // Unused by unthermostatted centroid modes.
   const int num_param = tokens.size();
   int pimd_num_param = num_param;
 
@@ -425,23 +428,58 @@ void Ensemble_PIMD::update_eco_modes()
 
 void Ensemble_PIMD::path_rng_state(std::vector<unsigned char>& state, bool restore)
 {
-  const size_t bytes = curand_states.size() * sizeof(gpurandState);
+  const size_t bytes = thermostat_internal ? curand_states.size() * sizeof(gpurandState) : 0;
+  const bool scr = path_isotropic_virial && use_scr_barostat;
+  // Same-build checkpoints retain the engine and the spare Box-Muller variate.
+  static_assert(std::is_trivially_copyable<std::mt19937>::value, "Nontrivial SCR generator.");
+  const size_t total =
+    bytes + (scr ? sizeof(rng) + sizeof(path_gaussian.iset) + sizeof(path_gaussian.gset) : 0);
   if (restore) {
-    if (bytes != state.size())
+    if (total != state.size())
       PRINT_INPUT_ERROR("Incompatible PIMD thermostat checkpoint size.");
-    CHECK(gpuMemcpy(curand_states.data(), state.data(), bytes, gpuMemcpyHostToDevice));
+    if (bytes)
+      CHECK(gpuMemcpy(curand_states.data(), state.data(), bytes, gpuMemcpyHostToDevice));
   } else {
-    state.resize(bytes);
-    CHECK(gpuMemcpy(state.data(), curand_states.data(), bytes, gpuMemcpyDeviceToHost));
+    state.resize(total);
+    if (bytes)
+      CHECK(gpuMemcpy(state.data(), curand_states.data(), bytes, gpuMemcpyDeviceToHost));
+  }
+  if (scr) {
+    auto* pos = state.data() + bytes;
+    auto transfer = [&](void* field, size_t n) {
+      if (restore)
+        std::memcpy(field, pos, n);
+      else
+        std::memcpy(pos, field, n);
+      pos += n;
+    };
+    transfer(&rng, sizeof(rng));
+    transfer(&path_gaussian.iset, sizeof(path_gaussian.iset));
+    transfer(&path_gaussian.gset, sizeof(path_gaussian.gset));
   }
 }
 
-double** Ensemble_PIMD::bind_path_bias(double* forces, double& damping_steps)
+double** Ensemble_PIMD::bind_path_bias(
+  double* forces,
+  double& damping_steps,
+  const double* isotropic_virial,
+  std::vector<double>& settings)
 {
-  if (use_eco_pimd || path_bias_force || !forces) {
-    PRINT_INPUT_ERROR("Path bias requires original Trotter frequencies and a single bias owner.");
+  if (path_bias_force || !forces) {
+    PRINT_INPUT_ERROR("Path bias requires a single bias owner.");
   }
-  damping_steps = temperature_coupling;
+  damping_steps = thermostat_centroid ? temperature_coupling : 0.0;
+  if (use_eco_pimd || !thermostat_centroid || isotropic_virial) {
+    settings = {
+      static_cast<double>(static_cast<int>(type)),
+      eco_omega_max_cm1,
+      static_cast<double>(use_scr_barostat)};
+  }
+  if (isotropic_virial) {
+    settings.insert(settings.end(), {target_pressure[0], elastic_modulus_[0], tau_p_});
+    path_isotropic_virial = isotropic_virial;
+    path_gaussian = default_svr_gaussian_cache();
+  }
   path_bias_force = forces;
   return position_beads.data();
 }
@@ -1053,6 +1091,8 @@ static void cpu_pressure_orthogonal(
 
 static void cpu_pressure_isotropic(
   std::mt19937& rng,
+  SVR_Gaussian_Cache& cache,
+  double bias_virial,
   bool use_scr_barostat,
   Box& box,
   double target_temperature,
@@ -1063,14 +1103,15 @@ static void cpu_pressure_isotropic(
 {
   double p[3];
   CHECK(gpuMemcpy(p, thermo + 2, sizeof(double) * 3, gpuMemcpyDeviceToHost));
-  const double pressure_instant = (p[0] + p[1] + p[2]) * 0.3333333333333333;
+  const double pressure_instant =
+    (p[0] + p[1] + p[2]) * 0.3333333333333333 + bias_virial / box.get_volume();
   const double scale_factor_Berendsen =
     1.0 - p_coupling[0] * (target_pressure[0] - pressure_instant);
   scale_factor = scale_factor_Berendsen;
   if (use_scr_barostat) {
     const double scale_factor_stochastic =
       sqrt(0.666666666666667 * p_coupling[0] * K_B * target_temperature / box.get_volume()) *
-      gasdev(rng);
+      gasdev(rng, cache);
     scale_factor += scale_factor_stochastic;
   }
   box.cpu_h[0] *= scale_factor;
@@ -1388,6 +1429,8 @@ void Ensemble_PIMD::compute2(
     double scale_factor;
     cpu_pressure_isotropic(
       rng,
+      path_isotropic_virial ? path_gaussian : default_svr_gaussian_cache(),
+      path_isotropic_virial ? *path_isotropic_virial : 0.0,
       use_scr_barostat,
       box,
       temperature,

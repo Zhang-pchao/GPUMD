@@ -88,20 +88,28 @@ int Integrate::get_number_of_beads() const { return number_of_beads; }
 
 void Integrate::path_rng_state(std::vector<unsigned char>& state, bool restore)
 {
-  if (type != EnsembleType::PIMD)
+  if (!is_pimd(type))
     PRINT_INPUT_ERROR("No active PIMD thermostat.");
   static_cast<Ensemble_PIMD*>(ensemble_.get())->path_rng_state(state, restore);
 }
 
-double** Integrate::bind_path_bias(double* forces, double& damping_steps)
+double** Integrate::bind_path_bias(
+  double* forces,
+  double& damping_steps,
+  const double* isotropic_virial,
+  std::vector<double>& settings)
 {
   if (
-    type != EnsembleType::PIMD || num_target_pressure_components != 0 ||
-    temperature1 != temperature2 || fixed_group >= 0 || move_group >= 0 || deform_x || deform_y ||
-    deform_z || deform_xy || deform_xz || deform_yz) {
-    PRINT_INPUT_ERROR("Path bias requires unconstrained, constant-temperature fixed-cell pimd.");
+    !is_pimd(type) ||
+    (type == EnsembleType::PIMD &&
+     (num_target_pressure_components > 1 || temperature1 != temperature2)) ||
+    fixed_group >= 0 || move_group >= 0 || deform_x || deform_y || deform_z || deform_xy ||
+    deform_xz || deform_yz) {
+    PRINT_INPUT_ERROR("Path bias requires unconstrained constant-temperature PIMD with fixed cell "
+                      "or isotropic pressure.");
   }
-  return static_cast<Ensemble_PIMD*>(ensemble_.get())->bind_path_bias(forces, damping_steps);
+  return static_cast<Ensemble_PIMD*>(ensemble_.get())
+    ->bind_path_bias(forces, damping_steps, isotropic_virial, settings);
 }
 
 const double* Integrate::get_energy_transferred() const { return ensemble_->energy_transferred; }
@@ -362,11 +370,11 @@ void Integrate::parse_ensemble(
     auto ensemble_pimd = std::make_unique<Ensemble_PIMD>(tokens, box);
     type = ensemble_pimd->type;
     number_of_beads = ensemble_pimd->get_number_of_beads();
+    num_target_pressure_components = ensemble_pimd->get_num_target_pressure_components();
     if (type == EnsembleType::PIMD) {
       temperature1 = ensemble_pimd->get_temperature1();
       temperature2 = ensemble_pimd->get_temperature2();
       temperature = ensemble_pimd->temperature;
-      num_target_pressure_components = ensemble_pimd->get_num_target_pressure_components();
     }
     ensemble_ = std::move(ensemble_pimd);
   } else if (tokens[1] == "msst") {

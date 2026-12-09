@@ -67,3 +67,6 @@ Notes
 
 Initialize the ring polymer with a ``pimd`` or ``pimd_scr`` run before using ``rpmd`` or ``trpmd``.
 The number of beads cannot change between runs.
+
+For whole-path PLUMED biases, compatible ensembles, pressure conventions and restart,
+see :ref:`kw_plumed`.

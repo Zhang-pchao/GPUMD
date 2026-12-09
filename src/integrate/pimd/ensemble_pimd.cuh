@@ -15,6 +15,7 @@
 
 #pragma once
 #include "integrate/ensemble.cuh"
+#include "integrate/svr_state.cuh"
 #include "utilities/gpu_macro.cuh"
 #ifdef USE_HIP
 #include <hiprand/hiprand_kernel.h>
@@ -33,7 +34,11 @@ public:
   void initialize_run(
     const double time_step, Atom& atom, Box& box, const std::vector<Group>& group) override;
 
-  double** bind_path_bias(double* forces, double& damping_steps);
+  double** bind_path_bias(
+    double* forces,
+    double& damping_steps,
+    const double* isotropic_virial,
+    std::vector<double>& settings);
   void path_rng_state(std::vector<unsigned char>& state, bool restore);
 
   int get_number_of_beads() const { return number_of_beads; }
@@ -64,6 +69,8 @@ public:
     Force& force) override;
 
 private:
+  const double* path_isotropic_virial = nullptr;
+  SVR_Gaussian_Cache path_gaussian;
   const double* path_bias_force = nullptr; // Borrowed from the active PLUMED action.
 
 protected:

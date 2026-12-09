@@ -80,11 +80,24 @@ For equilibrium PIMD, extend the same plugin command with an explicit mode::
   plumed <file> 1 <restart> path_integral coordinate_mean [path_checkpoint <stride>]
   plumed <file> 1 <restart> path_integral cv_mean [path_contraction <lambda>] [path_checkpoint <stride>]
 
-Use constant-temperature, fixed-cell ``ensemble pimd`` with the original Trotter frequencies.
-The atom count/order and the timestep must be fixed. Use a fully periodic orthogonal cell,
-or an orthogonal nonperiodic cell with nonperiodic PLUMED actions. Pressure control,
-Eco-PIMD, RPMD/TRPMD, moving/fixed groups, energy-dependent actions and multiple bias
-owners are unsupported. The three-parameter command remains available for classical MD.
+Use a fixed atom count/order, a constant timestep and an orthogonal cell.
+The path integrators supported by this command are:
+
+* Fixed-cell, constant-temperature ``pimd`` with ordinary or Eco frequencies.
+* ``rpmd`` and ``trpmd`` after native PIMD initialization. The path temperature
+  is inherited from the final PIMD target. A fixed restraint changes the
+  dynamics. Remove the bias for an unbiased dynamics segment and use an
+  appropriate initial ensemble. Time under an evolving bias cannot be
+  interpreted as a physical reaction time.
+* Isotropic, constant-temperature ``pimd_scr`` (stochastic cell rescaling)
+  and isotropic ``pimd`` (Berendsen pressure relaxation). These require a
+  fully periodic box. Berendsen pressure control does not reproduce
+  equilibrium volume fluctuations.
+
+Fixed cells may also be fully nonperiodic if the PLUMED actions support
+that boundary. Moving/fixed groups, an external deformation, anisotropic
+pressure control, energy-dependent actions and multiple bias owners are
+unsupported. The three-parameter command remains available for classical MD.
 The existing interval > 1 analysis schedule does not propagate a whole-path bias.
 
 Let :math:`P` denote the number of beads, :math:`c=P^{-1}\sum_b r_b` the image-consistent
@@ -124,6 +137,26 @@ potential energy and centroid-virial estimators exclude this external bias.
 Their samples still come from the biased simulation. An unbiased free energy
 requires a specified observable, appropriate reweighting and convergence checks.
 
+Isotropic bias pressure
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The native isotropic barostat rescales atomic centroids while preserving
+internal displacements. With PLUMED logical-atom forces :math:`f_b` and
+its virial tensor :math:`W` (PLUMED sign convention), the contribution
+added to the instantaneous pressure used by the barostat is
+
+.. math::
+
+   p_{B} = \frac{-\mathrm{tr}(W) -
+   \sum_{i,b}(q_{ib}-c_i)\cdot f_{ib}}{3V}.
+
+The PLUMED tensor includes explicit dependence on the periodic cell.
+For a centroid-only graph the displacement term vanishes. Forces on the
+logical atoms already include the derivative of the declared graph. No
+additional bead-count multiplier enters this pressure. The pressure columns
+in ``thermo.out`` retain the native physical estimator and exclude this
+separate external bias contribution.
+
 Path restart
 ^^^^^^^^^^^^
 
@@ -137,7 +170,13 @@ output files. For example, reissue the ensemble and use::
   plumed path.dat 1 1 path_integral cv_mean path_contraction 0.5 path_checkpoint 100
 
 Use the identical bias graph, model, order, masses, temperature, damping, timestep,
-box, mode and contraction, in the same output directory. Supply the ordinary
+ensemble, mode and contraction, in the same output directory. Use the same
+fixed box when applicable. For isotropic control the checkpoint restores the
+cell used to evaluate the bias and the rescaled cell used by the next step.
+It also checks the pressure parameters and saves the stochastic barostat
+generator and its spare Gaussian variate. Eco runs check the maximum frequency.
+For RPMD/TRPMD issue a native PIMD initialization segment with the original
+bead count and target temperature before restoring the dynamics checkpoint. Supply the ordinary
 GPUMD model/topology and velocity initialization for a new process; the engine
 checkpoint is authoritative for the bead phase space. It includes the complete
 bead coordinates and velocities, previous forces, Langevin generator state

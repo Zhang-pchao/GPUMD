@@ -87,7 +87,7 @@ static __global__ void gpu_pullback_path(
 void PLUMED::prepare_path(Integrate& integrate, Atom& atom, Box& box)
 {
   if (
-    integrate.get_type() != EnsembleType::PIMD || interval != 1 ||
+    !is_pimd(integrate.get_type()) || interval != 1 ||
     (restart != 0 && (restart != 1 || !checkpoint_stride))) {
     PRINT_INPUT_ERROR(
       "Path bias requires ensemble pimd, interval 1 and path_checkpoint for restart.");
@@ -105,7 +105,12 @@ void PLUMED::prepare_path(Integrate& integrate, Atom& atom, Box& box)
   n_atom = physical_atoms * (path_mode == PathMode::coordinate_mean ? 1 : beads);
   path_work.resize(3 * n_atom);
   path_kick.resize(3 * physical_atoms * beads);
-  bead_positions = integrate.bind_path_bias(path_kick.data(), damping_steps);
+  isotropic_path = integrate.get_num_target_pressure_components() == 1;
+  bead_positions = integrate.bind_path_bias(
+    path_kick.data(),
+    damping_steps,
+    isotropic_path ? &isotropic_virial : nullptr,
+    ensemble_settings);
 }
 
 void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use_saved_positions)
@@ -124,10 +129,11 @@ void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use
   }
   std::fill(cpu_f_vector.begin(), cpu_f_vector.end(), 0.0);
   std::fill(cpu_v_vector.begin(), cpu_v_vector.end(), 0.0);
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 3; ++j)
-      cpu_b_vector[3 * i + j] = box.pbc_x ? box.cpu_h[3 * j + i] : 0.0;
-  }
+  if (!use_saved_positions || !isotropic_path)
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j)
+        cpu_b_vector[3 * i + j] = box.pbc_x ? box.cpu_h[3 * j + i] : 0.0;
+    }
   stop_flag = 0;
   plumed_cmd(plumed_main, "setStep", &plumed_step);
   plumed_cmd(plumed_main, "setMasses", cpu_m_vector.data());
@@ -160,6 +166,28 @@ void PLUMED::calculate_path(int plumed_step, Box& box, bool checkpoint, bool use
   for (const double f : cpu_f_vector) {
     if (!std::isfinite(f))
       PRINT_INPUT_ERROR("Nonfinite PLUMED force in path bias.");
+  }
+  if (isotropic_path) {
+    // PLUMED differentiates an affine deformation of all virtual atoms and the cell.
+    // GPUMD scales only each atomic centroid. Remove the internal displacement work.
+    double trace = -(cpu_v_vector[0] + cpu_v_vector[4] + cpu_v_vector[8]);
+    if (!centroid_only && contraction != 0.0) {
+      for (int d = 0; d < 3; ++d)
+        for (int i = 0; i < physical_atoms; ++i) {
+          const int base = d * n_atom + i;
+          double mean = 0.0;
+          for (int b = 0; b < beads; ++b)
+            mean += cpu_q_vector[base + b * physical_atoms];
+          mean /= beads;
+          for (int b = 0; b < beads; ++b) {
+            const int j = base + b * physical_atoms;
+            trace -= (cpu_q_vector[j] - mean) * cpu_f_vector[j];
+          }
+        }
+    }
+    if (!std::isfinite(trace))
+      PRINT_INPUT_ERROR("Nonfinite isotropic PLUMED bias virial.");
+    isotropic_virial = trace / 3.0;
   }
   path_work.copy_from_host(cpu_f_vector.data());
   gpu_pullback_path<<<grid, 128>>>(

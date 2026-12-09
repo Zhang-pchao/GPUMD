@@ -70,7 +70,11 @@ public:
     const int number_of_atoms, const std::vector<Group>& group) const;
   int get_num_target_pressure_components() const;
   int get_number_of_beads() const;
-  double** bind_path_bias(double* forces, double& damping_steps);
+  double** bind_path_bias(
+    double* forces,
+    double& damping_steps,
+    const double* isotropic_virial,
+    std::vector<double>& settings);
   void path_rng_state(std::vector<unsigned char>& state, bool restore);
   const double* get_energy_transferred() const;
   const std::vector<double>& get_energy_transferred_n() const;

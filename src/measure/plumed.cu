@@ -111,7 +111,7 @@ void PLUMED::pre_run(
     PRINT_INPUT_ERROR("PLUMED step count overflows the supported integer range.");
   }
   final_step = start_step + number_of_steps;
-  init(time_step, integrate.get_temperature());
+  init(time_step, uses_path_bias() ? integrate.get_temperature2() : integrate.get_temperature());
 }
 
 PLUMED::PLUMED(const std::vector<std::string>& tokens, const std::string& potential_file)
