@@ -20,3 +20,17 @@ GPUMD uses the saved velocities, so the initial temperature in the :ref:`velocit
 The :ref:`ensemble <kw_ensemble>` target temperature still applies.
 Set the desired ensemble, time step and output commands in the new ``run.in``.
 This provides a continuation from the saved configuration; an identical trajectory to an uninterrupted run is not guaranteed.
+
+Path-integral runs
+------------------
+
+For a ring polymer with P beads, the file also contains a real-valued
+``pimd_phase`` property with 6P columns per atom. Each bead contributes
+its x, y, z coordinates in angstrom followed by its three velocity components
+in angstrom/fs, in bead order. The ordinary position and velocity columns
+remain the centroid. A new PIMD run reads the full phase space when its bead
+count matches. Older centroid-only files initialize all beads at the centroid.
+
+This restores the bead coordinates and momenta. Stochastic thermostat or
+barostat state, elapsed time and external bias history are separate. Follow
+the biasing software's restart procedure for a history-dependent bias.

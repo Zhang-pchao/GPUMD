@@ -19,6 +19,7 @@ The class defining the simulation model.
 Major contributors:
   Zheyong Fan: Initial implementation.
   Chengbing Chen: Reading atomic spins from model.xyz.
+  Pengchao Zhang: Ring-polymer phase-space input.
 ------------------------------------------------------------------------------*/
 
 #include "atom.cuh"
@@ -66,6 +67,7 @@ static void read_xyz_line_2(
   bool& has_spin_velocity,
   const bool enable_spin,
   int& num_columns,
+  int& initial_bead_count,
   int* property_offset,
   std::vector<Group>& group)
 {
@@ -163,12 +165,12 @@ static void read_xyz_line_2(
   }
 
   // properties
-  const int num_properties = 8;
+  const int num_properties = 9;
   std::string property_name[num_properties] = {
-    "species", "pos", "mass", "charge", "vel", "group", "spin", "spin_vel"};
-  const std::string property_type[num_properties] = {"s", "r", "r", "r", "r", "i", "r", "r"};
-  const int property_size[num_properties] = {1, 3, 1, 1, 3, 0, 3, 3};
-  int property_position[num_properties] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    "species", "pos", "mass", "charge", "vel", "group", "spin", "spin_vel", "pimd_phase"};
+  const std::string property_type[num_properties] = {"s", "r", "r", "r", "r", "i", "r", "r", "r"};
+  const int property_size[num_properties] = {1, 3, 1, 1, 3, 0, 3, 3, 0};
+  int property_position[num_properties] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
   bool has_properties = false;
   for (int n = 0; n < tokens.size(); ++n) {
     const std::string properties_string = "properties=";
@@ -204,7 +206,7 @@ static void read_xyz_line_2(
         property_lengths[k] = length;
         num_columns += length;
         for (int prop = 0; prop < num_properties; ++prop) {
-          if (sub_tokens[k * 3] == property_name[prop] && (prop < 6 || enable_spin)) {
+          if (sub_tokens[k * 3] == property_name[prop] && (prop < 6 || prop == 8 || enable_spin)) {
             if (property_position[prop] >= 0) {
               PRINT_INPUT_ERROR(
                 ("Duplicate " + property_name[prop] + " property in model.xyz.").c_str());
@@ -227,6 +229,14 @@ static void read_xyz_line_2(
       } else {
         has_velocity_in_xyz = 1;
         printf("Specify initial velocities here.\n");
+      }
+
+      if (property_position[8] >= 0) {
+        const int width = property_lengths[property_position[8]];
+        if (width % 6 != 0 || !has_velocity_in_xyz) {
+          PRINT_INPUT_ERROR("pimd_phase requires six components per bead and centroid velocities.");
+        }
+        initial_bead_count = width / 6;
       }
 
       if (property_position[5] < 0) {
@@ -278,6 +288,7 @@ static void read_xyz_in_line_3(
   const bool has_mass,
   const bool has_charge,
   const int num_columns,
+  const int initial_bead_count,
   const int* property_offset,
   Atom& atom,
   std::vector<Group>& group)
@@ -302,6 +313,26 @@ static void read_xyz_in_line_3(
       PRINT_INPUT_ERROR("number of columns does not match properties.\n");
     }
 
+    if (initial_bead_count && n == 0) {
+      atom.initial_beads.resize(initial_bead_count);
+      for (auto& bead : atom.initial_beads) {
+        bead.position.resize(3 * N);
+        bead.velocity.resize(3 * N);
+      }
+    }
+    for (int k = 0; k < initial_bead_count; ++k) {
+      const int offset = property_offset[8] + 6 * k;
+      for (int d = 0; d < 3; ++d) {
+        const double q = get_double_from_token(tokens[offset + d], __FILE__, __LINE__);
+        const double v =
+          get_double_from_token(tokens[offset + 3 + d], __FILE__, __LINE__) * TIME_UNIT_CONVERSION;
+        if (!std::isfinite(q) || !std::isfinite(v)) {
+          PRINT_INPUT_ERROR("Nonfinite position or velocity in pimd_phase.");
+        }
+        atom.initial_beads[k].position[n + d * N] = q;
+        atom.initial_beads[k].velocity[n + d * N] = v;
+      }
+    }
     const auto& symbol = tokens[property_offset[0]];
 
     atom.cpu_type[n] = atom.get_type(symbol);
@@ -385,7 +416,8 @@ void initialize_position(
   const bool spin_model = NEP_Spin_Model_File::is_spin_model(filename_potential);
 
   read_xyz_line_1(input, atom.number_of_atoms);
-  int property_offset[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int property_offset[9] = {};
+  int initial_bead_count = 0;
   int num_columns = 0;
   bool has_mass = true;
   bool has_charge = true;
@@ -399,11 +431,20 @@ void initialize_position(
     atom.spin_velocity_initialized,
     spin_model,
     num_columns,
+    initial_bead_count,
     property_offset,
     group);
 
   read_xyz_in_line_3(
-    input, has_velocity_in_xyz, has_mass, has_charge, num_columns, property_offset, atom, group);
+    input,
+    has_velocity_in_xyz,
+    has_mass,
+    has_charge,
+    num_columns,
+    initial_bead_count,
+    property_offset,
+    atom,
+    group);
 
   input.close();
 

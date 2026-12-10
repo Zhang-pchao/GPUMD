@@ -19,9 +19,11 @@ Dump a restart file
 Major contributors:
   Zheyong Fan: Initial implementation.
   Chengbing Chen: Spin-state restart data.
+  Pengchao Zhang: Ring-polymer phase-space output.
 --------------------------------------------------------------------------------------------------*/
 
 #include "dump_restart.cuh"
+#include "integrate/integrate.cuh"
 #include "model/box.cuh"
 #include "model/group.cuh"
 #include "utilities/common.cuh"
@@ -83,6 +85,17 @@ void Dump_Restart::end_of_step(
   if ((step + 1) % dump_interval_ != 0)
     return;
 
+  std::vector<Atom::BeadState> beads;
+  if (is_pimd(integrate.get_type())) {
+    beads.resize(atom.number_of_beads);
+    for (int k = 0; k < atom.number_of_beads; ++k) {
+      beads[k].position.resize(3 * atom.number_of_atoms);
+      beads[k].velocity.resize(3 * atom.number_of_atoms);
+      atom.position_beads[k].copy_to_host(beads[k].position.data());
+      atom.velocity_beads[k].copy_to_host(beads[k].velocity.data());
+    }
+  }
+
   FILE* fid = my_fopen("restart.xyz", "w");
 
   const int number_of_atoms = atom.number_of_atoms;
@@ -124,6 +137,9 @@ void Dump_Restart::end_of_step(
   if (!group.empty()) {
     fprintf(fid, ":group:I:%d", int(group.size()));
   }
+  if (!beads.empty()) {
+    fprintf(fid, ":pimd_phase:R:%zu", 6 * beads.size());
+  }
   fprintf(fid, "\n");
 
   for (int n = 0; n < number_of_atoms; n++) {
@@ -162,11 +178,21 @@ void Dump_Restart::end_of_step(
       fprintf(fid, "%d ", group[m].cpu_label[n]);
     }
 
+    for (const auto& bead : beads) {
+      for (int d = 0; d < 3; ++d) {
+        fprintf(fid, "%.17g ", bead.position[n + d * number_of_atoms]);
+      }
+      for (int d = 0; d < 3; ++d) {
+        fprintf(fid, "%.17g ", bead.velocity[n + d * number_of_atoms] * natural_to_A_per_fs);
+      }
+    }
     fprintf(fid, "\n");
   }
 
-  fflush(fid);
-  fclose(fid);
+  const bool write_failed = ferror(fid);
+  if (fclose(fid) || write_failed) {
+    PRINT_INPUT_ERROR("Could not finish writing restart.xyz.");
+  }
 }
 
 void Dump_Restart::post_run(

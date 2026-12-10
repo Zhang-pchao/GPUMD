@@ -26,6 +26,7 @@ Major contributors:
   Zheyong Fan: Initial implementation.
   Zezhu Zeng: Economised path-integral dynamics.
   Hekai Bu: Faster bead dynamics and centroid-virial estimates.
+  Pengchao Zhang: Bead-resolved restart initialization.
 ------------------------------------------------------------------------------*/
 
 #include "eco_pimd.cuh"
@@ -308,6 +309,22 @@ void Ensemble_PIMD::initialize(Atom& atom)
   std::vector<double*> virial_beads_cpu(number_of_beads);
 
   if (atom.number_of_beads == 0) {
+    if (!atom.initial_beads.empty() && atom.initial_beads.size() != number_of_beads) {
+      PRINT_INPUT_ERROR("pimd_phase bead count does not match the ensemble.");
+    }
+    if (!atom.initial_beads.empty()) {
+      // Preserve centroid velocity edits (e.g. velocity_ramp) made after reading the file.
+      std::vector<double> velocity(3 * number_of_atoms);
+      atom.velocity_per_atom.copy_to_host(velocity.data());
+      for (size_t j = 0; j < velocity.size(); ++j) {
+        const double shift = velocity[j] - atom.cpu_velocity_per_atom[j];
+        if (shift != 0.0) {
+          for (auto& bead : atom.initial_beads) {
+            bead.velocity[j] += shift;
+          }
+        }
+      }
+    }
     if (!thermostat_centroid) {
       PRINT_INPUT_ERROR("Cannot use RPMD or TRPMD before PIMD\n.");
     }
@@ -330,8 +347,13 @@ void Ensemble_PIMD::initialize(Atom& atom)
       atom.force_beads[k].resize(number_of_atoms * 3);
       atom.virial_beads[k].resize(number_of_atoms * 9);
 
-      atom.position_beads[k].copy_from_device(atom.position_per_atom.data());
-      atom.velocity_beads[k].copy_from_device(atom.velocity_per_atom.data());
+      if (atom.initial_beads.empty()) {
+        atom.position_beads[k].copy_from_device(atom.position_per_atom.data());
+        atom.velocity_beads[k].copy_from_device(atom.velocity_per_atom.data());
+      } else {
+        atom.position_beads[k].copy_from_host(atom.initial_beads[k].position.data());
+        atom.velocity_beads[k].copy_from_host(atom.initial_beads[k].velocity.data());
+      }
       atom.force_beads[k].copy_from_device(atom.force_per_atom.data());
     }
 

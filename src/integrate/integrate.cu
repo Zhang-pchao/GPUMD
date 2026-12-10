@@ -20,6 +20,7 @@ Major contributors:
   Zheyong Fan: Initial implementation.
   Wenhao Luo: Selectable grouping methods for fixed and moving atom groups.
   Paul Erhart: Corrected kinetic-energy reporting and single-precision box updates.
+  Pengchao Zhang: Consumption of input bead state at the first run.
 ------------------------------------------------------------------------------*/
 
 #include "ensemble_bao.cuh"
@@ -158,6 +159,8 @@ void Integrate::initialize(double time_step, Atom& atom, Box& box, const std::ve
   ensemble.deform_xz = deform_xz;
   ensemble.deform_yz = deform_yz;
   ensemble.initialize_run(time_step, atom, box, group);
+  // Only the first ensemble can start from the input configuration.
+  atom.initial_beads.clear();
 }
 
 void Integrate::finalize(const Atom& atom, const Box& box)
