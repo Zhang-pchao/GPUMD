@@ -49,6 +49,11 @@ public:
   GPU_Vector<double> potential_per_atom;     // per-atom potential energy (1 component)
   bool has_spin = false;
   bool spin_velocity_initialized = false;
+  struct BeadState {
+    std::vector<double> position;
+    std::vector<double> velocity;
+  };
+  std::vector<BeadState> initial_beads; // optional phase space from model.xyz
   // for beads in PIMD
   int number_of_beads = 0;
   std::vector<GPU_Vector<double>> position_beads;

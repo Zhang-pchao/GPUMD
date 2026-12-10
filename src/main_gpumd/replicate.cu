@@ -17,6 +17,7 @@
 Major contributors:
   Shuning Pan: Initial implementation.
   Chengbing Chen: Replication of atomic spins.
+  Pengchao Zhang: Replication of ring-polymer phase space.
 ------------------------------------------------------------------------------*/
 
 #include "replicate.cuh"
@@ -57,6 +58,11 @@ void Replicate(const int r[3], Box& box, Atom& atoms, std::vector<Group>& groups
   new_atoms.cpu_charge.resize(N);
   new_atoms.cpu_position_per_atom.resize(N * 3);
   new_atoms.cpu_velocity_per_atom.resize(N * 3);
+  new_atoms.initial_beads.resize(atoms.initial_beads.size());
+  for (auto& bead : new_atoms.initial_beads) {
+    bead.position.resize(N * 3);
+    bead.velocity.resize(N * 3);
+  }
   new_atoms.has_spin = atoms.has_spin;
   new_atoms.spin_velocity_initialized = atoms.spin_velocity_initialized;
   if (atoms.has_spin) {
@@ -74,9 +80,16 @@ void Replicate(const int r[3], Box& box, Atom& atoms, std::vector<Group>& groups
           for (int m = 0; m < groups.size(); m++)
             new_groups[m].cpu_label[cur] = groups[m].cpu_label[nn];
           for (int d = 0; d < 3; d++) {
-            new_atoms.cpu_position_per_atom[cur + d * N] = atoms.cpu_position_per_atom[nn + d * n];
-            new_atoms.cpu_position_per_atom[cur + d * N] +=
+            const double shift =
               i * box.cpu_h[d * 3] + j * box.cpu_h[d * 3 + 1] + k * box.cpu_h[d * 3 + 2];
+            new_atoms.cpu_position_per_atom[cur + d * N] =
+              atoms.cpu_position_per_atom[nn + d * n] + shift;
+            for (size_t b = 0; b < atoms.initial_beads.size(); ++b) {
+              new_atoms.initial_beads[b].position[cur + d * N] =
+                atoms.initial_beads[b].position[nn + d * n] + shift;
+              new_atoms.initial_beads[b].velocity[cur + d * N] =
+                atoms.initial_beads[b].velocity[nn + d * n];
+            }
             new_atoms.cpu_velocity_per_atom[cur + d * N] = atoms.cpu_velocity_per_atom[nn + d * n];
             if (atoms.has_spin) {
               new_atoms.cpu_spin_per_atom[cur + d * N] = atoms.cpu_spin_per_atom[nn + d * n];
@@ -103,6 +116,7 @@ void Replicate(const int r[3], Box& box, Atom& atoms, std::vector<Group>& groups
     groups[m].find_size(N, m);
     groups[m].find_contents(N);
   }
+  atoms.initial_beads.swap(new_atoms.initial_beads);
   atoms.number_of_atoms = N;
   atoms.cpu_type.assign(new_atoms.cpu_type.begin(), new_atoms.cpu_type.end());
   atoms.cpu_mass.assign(new_atoms.cpu_mass.begin(), new_atoms.cpu_mass.end());

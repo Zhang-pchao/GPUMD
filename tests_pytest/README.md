@@ -222,3 +222,6 @@ The suite checks pulled-back bead forces, velocity kicks, centroid-virial kineti
 isotropic/orthogonal/triclinic bias virials and NPT barostat response against independent
 finite differences, zero-bias agreement with unmodified PIMD/RPMD/TRPMD/PIMD_SCR runs,
 classical-MD and analysis-only PIMD backward compatibility, and unsupported-input guards.
+
+`test_pimd_restart.py` checks per-bead XYZ positions and velocities, a separate-process
+restart, supercell replication and rejection of a mismatched bead count.
